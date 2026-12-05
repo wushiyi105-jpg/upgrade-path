@@ -3,9 +3,7 @@
 - 版本：`0.2.0`
 - 状态：可运行产品切片，未正式验收
 - 分支：`codex/initial-build`
-- HEAD：`4545b0e8f2b53fab121af125740c66a04d6adabb`
-- CI：`47557163283` success（Python 3.10 / 3.12）
-- 测试：14 个，0 失败
+- HEAD / CI：以远端分支最新提交与 GitHub Actions 为准
 - 作者：罗之之
 
 ## 已实现
