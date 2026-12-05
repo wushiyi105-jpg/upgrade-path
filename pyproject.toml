@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "upgrade-path"
-version = "0.1.0"
-description = "依赖与 API 升级迁移"
+version = "0.2.0"
+description = "依赖与 API 升级工作台：风险判断、迁移任务板与工具观察"
 requires-python = ">=3.10"
 dependencies = []
 authors = [{name = "罗之之"}]
