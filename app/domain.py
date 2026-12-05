@@ -200,9 +200,9 @@ def risk_assessment(project: dict[str, Any]) -> dict[str, Any]:
             }
         )
     score = max(0, min(100, score))
-    if score >= 70:
+    if score >= 50:
         risk, decision = "high", "block"
-    elif score >= 40:
+    elif score >= 30:
         risk, decision = "medium", "canary"
     else:
         risk, decision = "low", "go"
