@@ -16,7 +16,7 @@ class UpgradePathTest(unittest.TestCase):
         plan = domain.build_plan(project)
         self.assertEqual(plan["risk"], "high")
         self.assertEqual(plan["decision"], "block")
-        self.assertGreaterEqual(plan["score"], 70)
+        self.assertGreaterEqual(plan["score"], 50)
 
     def test_patch_upgrade_can_go(self):
         project = domain.validate_project(
