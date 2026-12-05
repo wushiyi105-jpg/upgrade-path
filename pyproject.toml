@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "依赖与 API 升级迁移"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "罗之之"}]
 
 [project.scripts]
 upgrade-path = "app.cli:main"
