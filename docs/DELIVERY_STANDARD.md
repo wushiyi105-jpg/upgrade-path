@@ -28,7 +28,7 @@
 
 - SQLite 表：`projects`、`plans`、`tasks`、`ai_runs`、`pending_runs`、`settings`；稳定 ID、外键、唯一约束和服务层校验在 `app/store.py`。
 - 事务：设置保存、预览创建、确认领取、结果 + 终态写回使用 `BEGIN IMMEDIATE`。确认后的 `claim_token` 与 `status='running'` 是唯一写回条件，迟到结果不能覆盖已恢复的 failed/expired 或已完成行。
-- 配置代：每次保存设置递增 `config_generation`，预览保存代次、Key 密文指纹、端点、模型、输出上限和内容摘要；确认时在同一事务内复核，任一变化即拒绝发送。
+- 配置代：每次保存设置递增 `config_generation`，预览保存代次、Key 指纹、端点、模型、输出上限和内容摘要；确认时在同一事务内复核，任一变化即拒绝发送。
 - 迁移：当前是单文件 SQLite 初始化 + `ALTER TABLE` 兼容旧库，没有 Alembic。`uv.lock` 已提交，CI 运行 `uv lock --check` 并用 3.10/3.12 测试。
 - 保留/删除：本机数据目录由 `--db`/`APP_DB` 指定；清空 Key 只删除 `api_key_enc`/`key_hint`，不删除业务记录。没有自动保留期和删除工作流。
 

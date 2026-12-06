@@ -57,7 +57,7 @@ class StoreTest(unittest.TestCase):
             {},
             [{"role": "user", "content": "hi"}],
             "[user]\nhi",
-            {"config_generation": 1, "key_ref": "test"},
+            {"config_generation": 1, "key_fingerprint": "test"},
             provider="byok",
             model="synthetic",
             daily_limit=10,

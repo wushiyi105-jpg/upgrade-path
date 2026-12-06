@@ -15,7 +15,7 @@ from .store import Store
 STORE: Store | None = None
 
 
-def _byok_binding(settings: dict, messages: list[dict[str, str]], api_key: str, encrypted: str) -> dict:
+def _byok_binding(settings: dict, messages: list[dict[str, str]], api_key: str) -> dict:
     """Freeze every value that affects the actual request, not just its label."""
     return {
         "endpoint": model.endpoint(str(settings["base_url"])),
@@ -24,7 +24,6 @@ def _byok_binding(settings: dict, messages: list[dict[str, str]], api_key: str, 
         "timeout_seconds": int(settings["timeout_seconds"]),
         "estimated_input_tokens": max(1, sum(len(m["content"]) for m in messages) // 4),
         "key_fingerprint": hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12],
-        "key_ref": hashlib.sha256(encrypted.encode("utf-8")).hexdigest()[:16],
         "config_generation": int(settings.get("config_generation", 1)),
         "content_digest": ai.messages_digest(messages),
     }
@@ -37,10 +36,9 @@ def _create_byok_pending(
     if settings.get("provider_mode") != "byok":
         return None
     api_key = STORE.get_api_key()
-    encrypted = STORE.get_key_ciphertext()
     messages = ai.build_remote_messages(capability, project, plan_row["data"], payload)
     preview = ai.preview_messages(messages)
-    request_json = _byok_binding(settings, messages, api_key, encrypted)
+    request_json = _byok_binding(settings, messages, api_key)
     return STORE.create_pending(
         project["id"],
         plan_row["id"],
@@ -115,7 +113,7 @@ a{{color:var(--brand)}} .button,button{{display:inline-block;background:var(--br
 form.inline{{display:inline}} label{{display:block;margin:12px 0 6px;font-weight:650;font-size:13px}} input,textarea,select{{width:100%;box-sizing:border-box;padding:10px 11px;border:1px solid #cfd4dc;border-radius:9px;font:inherit;background:#fff}} textarea{{min-height:92px;resize:vertical}}
 .row{{display:grid;grid-template-columns:1fr 1fr;gap:14px}} .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}} .empty{{padding:28px;text-align:center;color:var(--muted);border:1px dashed #cfd4dc;border-radius:12px;background:#fcfcfd}}
 .riskbar{{height:10px;background:#eaecf0;border-radius:999px;overflow:hidden;margin:8px 0 4px}} .riskbar span{{display:block;height:100%;background:linear-gradient(90deg,#12b76a,#f79009,#f04438);border-radius:999px}}
-pre{{white-space:pre-wrap;word-break:break-word;background:#101828;color:#e4e7ec;padding:14px;border-radius:11px;overflow:auto;font-size:13px}} code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
+pre{{white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;background:#101828;color:#e4e7ec;padding:14px;border-radius:11px;overflow:auto;max-width:100%;font-size:13px}} details{{min-width:0}} .card,.two>*,.shell>*{{min-width:0}} code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
 .task{{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #f2f4f7}} .task:last-child{{border-bottom:0}} .task form{{margin:0}} .check{{width:18px;height:18px;border-radius:5px;border:1px solid #98a2b3;display:grid;place-items:center;font-size:12px;margin-top:2px}} .done .check{{background:#12b76a;color:#fff;border-color:#12b76a}} .blocked{{color:var(--red)}}
 .phase{{font-size:12px;color:var(--muted);margin:16px 0 4px;text-transform:uppercase;letter-spacing:.05em}}
 .ai-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}} .ai-card{{border:1px solid var(--line);border-radius:12px;padding:12px;background:#fcfcfd}} .ai-card b{{display:block;margin-bottom:2px}} .ai-card p{{margin:0;color:var(--muted);font-size:12px}} .ai-card form{{margin-top:9px}}
@@ -431,6 +429,11 @@ class Handler(BaseHTTPRequestHandler):
             ai_result = None
             if query.get("run"):
                 run = STORE.get_ai_run(query["run"][0])
+                if not run:
+                    completed = STORE.get_pending(query["run"][0], project["id"])
+                    if completed and completed["status"] == "completed":
+                        latest = STORE.list_ai_runs(project["id"], limit=1)
+                        run = latest[0] if latest else None
                 if run and run["project_id"] == project["id"]:
                     ai_result = run["output"]
             return self._send(

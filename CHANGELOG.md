@@ -3,7 +3,7 @@
 ## 0.3.1
 
 - 发送预览改为完整、不截断的消息，展示内容 SHA-256；确认时重新核对同一摘要。
-- 增加 `config_generation` 与 Key 密文指纹，确认领取在单事务内复核设置代际，配置或 Key 变更即拒绝发送。
+- 增加 `config_generation` 与 Key 指纹，确认领取在单事务内复核设置代际，配置或 Key 变更即拒绝发送。
 - 待确认发送增加 `claim_token`；结果和终态一次事务写回，迟到结果不能覆盖 failed/expired/completed。
 - 新增只读工具注册表 `app/tools.py`，记录观察轨迹；PASS/FAIL/部分结果选择不同下一步。
 - Chromium UI 证据增加实际像素宽高、横向溢出审计、长输出尾部与工具轨迹截图。

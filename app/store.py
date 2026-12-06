@@ -27,11 +27,6 @@ def _id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def _key_ref(encrypted: str) -> str:
-    """Stable fingerprint of the stored ciphertext, never the plaintext key."""
-    return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()[:16]
-
-
 class Store:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or os.environ.get("APP_DB", "data/app.db"))
@@ -388,14 +383,21 @@ class Store:
             if api_key:
                 encrypted = security.encrypt_secret(api_key, self.key_path)
                 hint = "••••" + api_key[-4:] if len(api_key) >= 8 else "已保存"
-                for key, value in (("api_key_enc", encrypted), ("key_hint", hint)):
+                fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+                for key, value in (
+                    ("api_key_enc", encrypted),
+                    ("key_hint", hint),
+                    ("key_fingerprint", fingerprint),
+                ):
                     conn.execute(
                         "INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)"
                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                         (key, json.dumps(value, ensure_ascii=False), now),
                     )
             elif clear_key:
-                conn.execute("DELETE FROM settings WHERE key IN ('api_key_enc','key_hint')")
+                conn.execute(
+                    "DELETE FROM settings WHERE key IN ('api_key_enc','key_hint','key_fingerprint')"
+                )
         return self.get_settings()
 
     def get_key_ciphertext(self) -> str:
@@ -535,7 +537,7 @@ class Store:
 
             if not encrypted:
                 refuse("API Key 已删除，未发送；请重新预览，或回退本地能力")
-            if request.get("key_ref") != _key_ref(str(encrypted)):
+            if request.get("key_fingerprint") != settings.get("key_fingerprint"):
                 refuse("API Key 已变更，未发送；请重新预览，或回退本地能力")
             if int(request.get("config_generation", -1)) != generation:
                 refuse("模型配置已更新，未发送；请重新预览，或回退本地能力")
