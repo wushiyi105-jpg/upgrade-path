@@ -6,10 +6,11 @@ confirms the saved preview in ``app.server``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
-from . import domain
+from . import domain, tools
 
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "description": "判断是否放行、灰度或阻断"},
@@ -108,14 +109,21 @@ def generate(project: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def observe(project: dict[str, Any], plan: dict[str, Any], output: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    updated, observation = domain.apply_observation(plan, output)
+    """Run the registered read-only observation tools, then choose the next step.
+
+    The trace is deliberately kept in the result so the page can show which
+    business tool was called, what it returned, and why the next action changed.
+    """
+    updated, observation, trace, next_action = tools.observe_flow(project, plan, output)
     result = {
         "capability": "observe",
         "title": "工具观察",
         "summary": observation["summary"],
         "bullets": observation["notes"] or ["没有可展示的输出行"],
         "confidence": 0.9 if observation["status"] == "pass" else 0.7,
-        "next_action": "继续灰度" if observation["status"] == "pass" else "先修失败项再验证",
+        "next_action": next_action,
+        "next_tool": trace[-1]["tool"] if trace else "",
+        "trace": trace,
     }
     return updated, result
 
@@ -171,7 +179,7 @@ def build_remote_messages(
         "judge": "判断当前计划应 go、canary 还是 block，并给出依据。",
         "explain": "解释风险分与阻断证据，不要只复述总分。",
         "generate": "生成可复制的升级命令与迁移检查清单，命令只供展示。",
-        "observe": "只根据粘贴的工具输出判断验证状态与下一步，不执行命令。",
+        "observe": "只根据粘贴的工具输出和已登记只读工具的结果判断验证状态与下一步，不执行命令，不调用未登记工具。",
     }[capability]
     raw = json.dumps(context, ensure_ascii=False)
     if len(raw) > 24000:
@@ -182,14 +190,22 @@ def build_remote_messages(
     ]
 
 
-def preview_messages(messages: list[dict[str, str]], per_message: int = 2400) -> str:
-    """Return a bounded preview that contains no credential material."""
+def messages_digest(messages: list[dict[str, str]]) -> str:
+    """Return the immutable digest of the exact messages that will be sent."""
+    canonical = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def preview_messages(messages: list[dict[str, str]]) -> str:
+    """Return the full, untruncated content shown before confirmation.
+
+    The caller must send exactly these messages.  The page shows the full text in
+    a scrollable details block and the request stores ``messages_digest``; a
+    preview that is shortened would make the user unable to inspect the tail.
+    """
     parts: list[str] = []
     for message in messages:
-        text = message.get("content", "")
-        if len(text) > per_message:
-            text = text[:per_message] + "\n…[预览截断]"
-        parts.append(f"[{message.get('role', 'unknown')}]\n{text}")
+        parts.append(f"[{message.get('role', 'unknown')}]\n{message.get('content', '')}")
     return "\n\n".join(parts)
 
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "upgrade-path"
-version = "0.3.0"
+version = "0.3.1"
 description = "依赖与 API 升级工作台：风险判断、迁移任务板、工具观察与 BYOK 确认发送"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]
@@ -15,3 +15,6 @@ upgrade-path = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.uv]
+index-url = "https://pypi.org/simple"

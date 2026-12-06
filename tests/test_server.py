@@ -123,14 +123,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("POST", f"{location}/plan")[0], 303)
         return location
 
-    def _configure_byok(self, daily=2, timeout=2, base_url=None, key="sk-test-secret-1234"):
+    def _configure_byok(self, daily=2, timeout=2, base_url=None, key="sk-test-secret-1234", model_name="synthetic-model"):
         return self.request(
             "POST",
             "/settings",
             {
                 "provider_mode": "byok",
                 "base_url": base_url or self.model_url,
-                "model_name": "synthetic-model",
+                "model_name": model_name,
                 "api_key": key,
                 "timeout_seconds": str(timeout),
                 "max_output_tokens": "256",
@@ -275,6 +275,44 @@ class ServerTest(unittest.TestCase):
         status, page, _ = self.request("POST", f"{project_path}/ai/explain")
         self.assertEqual(status, 400)
         self.assertIn("预算已用完", page)
+
+    def test_long_tail_is_visible_and_exactly_sent(self):
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        tail = "TAIL-MARKER-" + "z" * 120
+        output = "PASS contract\n" + ("x" * 3000) + "\n" + tail
+        status, _, location = self.request("POST", f"{project_path}/observe", {"output": output})
+        self.assertEqual(status, 303)
+        self.assertIn("?pending=", location)
+        pending_id = location.split("?pending=")[1]
+        status, page, _ = self.request("GET", location)
+        self.assertEqual(status, 200)
+        self.assertIn(tail, page)
+        self.assertIn("查看完整发送内容", page)
+        self.assertIn("SHA-256", page)
+        self.assertEqual(ModelHandler.calls, [])
+
+        status, _, location = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        self.assertEqual(len(ModelHandler.calls), 1)
+        sent = "\n".join(message["content"] for message in ModelHandler.calls[0]["messages"])
+        self.assertIn(tail, sent)
+        status, page, _ = self.request("GET", location)
+        self.assertEqual(status, 200)
+        self.assertIn("查看工具轨迹", page)
+        self.assertIn("read_validation_output", page)
+
+    def test_config_change_after_preview_is_refused(self):
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        self.assertEqual(self._configure_byok(daily=4, model_name="other-model")[0], 303)
+        status, page, _ = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 400)
+        self.assertIn("模型配置已更新", page)
+        self.assertEqual(ModelHandler.calls, [])
 
     def test_timeout_failure_can_fall_back_locally(self):
         ModelHandler.slow = True

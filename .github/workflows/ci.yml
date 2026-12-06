@@ -12,10 +12,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install ruff
-        run: python -m pip install ruff==0.17.6
+      - name: Install lint tools
+        run: python -m pip install ruff==0.17.6 uv
       - name: Lint
         run: ruff check app tests
+      - name: Lockfile check
+        run: uv lock --check
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -33,6 +35,23 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Demo flow
         run: python -m app.cli demo
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+      - name: Install wheel outside source tree
+        run: |
+          python -m pip install dist/*.whl
+          cd /tmp
+          upgrade-path --help
+          python -c "import app.server, app.tools; print('wheel import ok')"
   ui-evidence:
     runs-on: ubuntu-latest
     steps:

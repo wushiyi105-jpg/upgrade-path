@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -24,6 +25,11 @@ def _later(minutes: int) -> str:
 
 def _id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _key_ref(encrypted: str) -> str:
+    """Stable fingerprint of the stored ciphertext, never the plaintext key."""
+    return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()[:16]
 
 
 class Store:
@@ -103,6 +109,7 @@ class Store:
                     model TEXT NOT NULL,
                     status TEXT NOT NULL,
                     error TEXT NOT NULL DEFAULT '',
+                    claim_token TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     started_at TEXT,
@@ -119,16 +126,17 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_pending_project ON pending_runs(project_id, created_at DESC);
                 """
             )
-            for column, ddl in (
-                ("provider", "TEXT NOT NULL DEFAULT 'local'"),
-                ("model", "TEXT NOT NULL DEFAULT ''"),
-                ("latency_ms", "INTEGER NOT NULL DEFAULT 0"),
-                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            for table, column, ddl in (
+                ("ai_runs", "provider", "TEXT NOT NULL DEFAULT 'local'"),
+                ("ai_runs", "model", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_runs", "latency_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("ai_runs", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("ai_runs", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("pending_runs", "claim_token", "TEXT NOT NULL DEFAULT ''"),
             ):
-                existing = {row["name"] for row in conn.execute("PRAGMA table_info(ai_runs)").fetchall()}
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
                 if column not in existing:
-                    conn.execute(f"ALTER TABLE ai_runs ADD COLUMN {column} {ddl}")
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
     def create_project(self, project: dict[str, Any]) -> dict[str, Any]:
@@ -299,6 +307,7 @@ class Store:
             "timeout_seconds": 20,
             "max_output_tokens": 600,
             "daily_run_limit": 20,
+            "config_generation": 1,
             "has_api_key": False,
         }
         with self._db() as conn:
@@ -314,6 +323,10 @@ class Store:
                 has_key = True
                 continue
             defaults[key] = value
+        try:
+            defaults["config_generation"] = max(1, int(defaults.get("config_generation", 1)))
+        except (TypeError, ValueError):
+            defaults["config_generation"] = 1
         defaults["has_api_key"] = has_key
         return defaults
 
@@ -359,6 +372,13 @@ class Store:
         }
         now = _now()
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM settings WHERE key='config_generation'").fetchone()
+            try:
+                generation = int(json.loads(row["value"])) if row else 1
+            except (TypeError, ValueError):
+                generation = 1
+            normalized["config_generation"] = generation + 1
             for key, value in normalized.items():
                 conn.execute(
                     "INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)"
@@ -378,22 +398,31 @@ class Store:
                 conn.execute("DELETE FROM settings WHERE key IN ('api_key_enc','key_hint')")
         return self.get_settings()
 
-    def get_api_key(self) -> str:
+    def get_key_ciphertext(self) -> str:
         with self._db() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key='api_key_enc'").fetchone()
         if not row:
             raise ValueError("还没有保存 BYOK API Key")
-        return security.decrypt_secret(json.loads(row["value"]), self.key_path)
+        return str(json.loads(row["value"]))
+
+    def get_api_key(self) -> str:
+        return self.decrypt_key(self.get_key_ciphertext())
+
+    def decrypt_key(self, encrypted: str) -> str:
+        return security.decrypt_secret(encrypted, self.key_path)
+
+    def _attempts_today(self, conn: sqlite3.Connection) -> int:
+        today = datetime.now(timezone.utc).date().isoformat()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM pending_runs WHERE provider='byok'"
+            " AND status IN ('running','failed','completed') AND substr(created_at,1,10)=?",
+            (today,),
+        ).fetchone()
+        return int(row["n"])
 
     def remote_attempts_today(self) -> int:
-        today = datetime.now(timezone.utc).date().isoformat()
         with self._db() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM pending_runs WHERE provider='byok'"
-                " AND status IN ('running','failed','completed') AND substr(created_at,1,10)=?",
-                (today,),
-            ).fetchone()
-        return int(row["n"])
+            return self._attempts_today(conn)
 
     def _recover_pending(self) -> None:
         now = datetime.now(timezone.utc)
@@ -424,11 +453,12 @@ class Store:
         model: str,
         daily_limit: int,
     ) -> dict[str, Any]:
-        if self.remote_attempts_today() >= daily_limit:
-            raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
         run_id = _id()
         now = _now()
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._attempts_today(conn) >= daily_limit:
+                raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
             conn.execute(
                 "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,provider,model,status,error,created_at,expires_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -462,7 +492,14 @@ class Store:
                 row = conn.execute("SELECT * FROM pending_runs WHERE id=?", (run_id,)).fetchone()
         return self._pending(row) if row else None
 
-    def claim_pending(self, run_id: str, project_id: str, daily_limit: int) -> dict[str, Any]:
+    def claim_pending(self, run_id: str, project_id: str) -> dict[str, Any]:
+        """Atomically bind the confirmation to the saved settings generation.
+
+        The settings row, ciphertext reference and pending state are read under
+        one ``BEGIN IMMEDIATE`` transaction.  If the operator changed any setting
+        or replaced/deleted the Key after the preview, confirmation is refused
+        before a network request is made.
+        """
         self._recover_pending()
         now = _now()
         with self._db() as conn:
@@ -477,30 +514,146 @@ class Store:
             if row["expires_at"] <= now:
                 conn.execute("UPDATE pending_runs SET status='expired', finished_at=? WHERE id=?", (now, run_id))
                 raise ValueError("发送确认已过期，请重新发起")
-            if self.remote_attempts_today() >= daily_limit:
+            settings_rows = conn.execute("SELECT key,value FROM settings").fetchall()
+            settings: dict[str, Any] = {}
+            for setting in settings_rows:
+                try:
+                    settings[setting["key"]] = json.loads(setting["value"])
+                except json.JSONDecodeError:
+                    settings[setting["key"]] = setting["value"]
+            generation = int(settings.get("config_generation", 1))
+            encrypted = settings.get("api_key_enc")
+            request = json.loads(row["request_json"])
+            def refuse(message: str) -> None:
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status='pending'",
+                    (message, now, run_id),
+                )
+                conn.commit()
+                raise ValueError(message)
+
+            if not encrypted:
+                refuse("API Key 已删除，未发送；请重新预览，或回退本地能力")
+            if request.get("key_ref") != _key_ref(str(encrypted)):
+                refuse("API Key 已变更，未发送；请重新预览，或回退本地能力")
+            if int(request.get("config_generation", -1)) != generation:
+                refuse("模型配置已更新，未发送；请重新预览，或回退本地能力")
+            daily_limit = int(settings.get("daily_run_limit", 20))
+            if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
+            token = uuid.uuid4().hex
             conn.execute(
-                "UPDATE pending_runs SET status='running', started_at=? WHERE id=? AND status='pending'",
-                (now, run_id),
+                "UPDATE pending_runs SET status='running', claim_token=?, started_at=?"
+                " WHERE id=? AND status='pending'",
+                (token, now, run_id),
             )
         claimed = self.get_pending(run_id, project_id)
         if not claimed or claimed["status"] != "running":
             raise ValueError("发送确认未能领取，请刷新后重试")
+        claimed["claim_token"] = token
+        claimed["api_key_enc"] = str(encrypted)
         return claimed
 
-    def complete_pending(self, run_id: str) -> None:
-        with self._db() as conn:
-            conn.execute(
-                "UPDATE pending_runs SET status='completed', error='', finished_at=? WHERE id=?",
-                (_now(), run_id),
-            )
+    def finalize_pending(
+        self,
+        run_id: str,
+        project_id: str,
+        plan_id: str,
+        capability: str,
+        payload: dict[str, Any],
+        output: dict[str, Any],
+        *,
+        claim_token: str = "",
+        provider: str = "byok",
+        model: str = "",
+        latency_ms: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        plan_update: dict[str, Any] | None = None,
+        allowed_statuses: tuple[str, ...] = ("running",),
+    ) -> bool:
+        """Write the result and terminal state in one transaction.
 
-    def fail_pending(self, run_id: str, error: str) -> None:
+        A late result after timeout recovery (or after a fallback completed the
+        pending row) no longer matches ``running``/``claim_token``, so it cannot
+        flip the row back to completed or add a second ai_run.
+        """
+        now = _now()
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM pending_runs WHERE id=? AND project_id=?", (run_id, project_id)
+            ).fetchone()
+            if not row or row["status"] not in allowed_statuses:
+                return False
+            if claim_token and str(row["claim_token"]) != claim_token:
+                return False
+            rid = _id()
             conn.execute(
-                "UPDATE pending_runs SET status='failed', error=?, finished_at=? WHERE id=?",
-                (str(error)[:1200], _now(), run_id),
+                "INSERT INTO ai_runs (id,project_id,plan_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    project_id,
+                    plan_id,
+                    capability,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    provider,
+                    model,
+                    max(0, int(latency_ms)),
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    now,
+                ),
             )
+            if plan_update is not None:
+                conn.execute(
+                    "UPDATE plans SET score=?,decision=?,summary=?,data=?,updated_at=? WHERE id=?",
+                    (
+                        int(plan_update.get("score", 0)),
+                        plan_update.get("decision", "canary"),
+                        plan_update.get("summary", ""),
+                        json.dumps(plan_update, ensure_ascii=False),
+                        now,
+                        plan_id,
+                    ),
+                )
+            conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
+            placeholders = ",".join("?" for _ in allowed_statuses)
+            params: list[Any] = [now, run_id, *allowed_statuses]
+            if claim_token:
+                cursor = conn.execute(
+                    f"UPDATE pending_runs SET status='completed', error='', finished_at=?"
+                    f" WHERE id=? AND status IN ({placeholders}) AND claim_token=?",
+                    (*params, claim_token),
+                )
+            else:
+                cursor = conn.execute(
+                    f"UPDATE pending_runs SET status='completed', error='', finished_at=?"
+                    f" WHERE id=? AND status IN ({placeholders})",
+                    tuple(params),
+                )
+            if cursor.rowcount != 1:
+                raise RuntimeError("发送状态在写入结果时发生变化")
+        return True
+
+    def fail_pending(self, run_id: str, error: str, *, claim_token: str = "") -> bool:
+        with self._db() as conn:
+            if claim_token:
+                cursor = conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status='running' AND claim_token=?",
+                    (str(error)[:1200], _now(), run_id, claim_token),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status IN ('pending','running')",
+                    (str(error)[:1200], _now(), run_id),
+                )
+            return cursor.rowcount == 1
 
     def cancel_pending(self, run_id: str, project_id: str) -> bool:
         with self._db() as conn:
@@ -593,6 +746,7 @@ class Store:
             "model": row["model"],
             "status": row["status"],
             "error": row["error"],
+            "claim_token": row["claim_token"],
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
             "started_at": row["started_at"],

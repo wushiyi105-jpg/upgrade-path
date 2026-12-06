@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import struct
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,6 +74,13 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def png_size(path: Path) -> tuple[int, int]:
+    header = path.read_bytes()[:24]
+    if header[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"{path.name}: not a PNG")
+    return struct.unpack(">II", header[16:24])
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.TemporaryDirectory()
@@ -122,6 +130,11 @@ def main() -> None:
     post(port, f"{project_path}/runs/{first_pending}/confirm", {})
     second = post(port, f"{project_path}/ai/explain", {})
     second_pending = parse_qs(urlparse(second).query)["pending"][0]
+    tail = "TAIL-UI-EVIDENCE-MUST-BE-VISIBLE"
+    long_output = "PASS contract\n" + ("x" * 3000) + "\n" + tail
+    third = post(port, f"{project_path}/observe", {"output": long_output})
+    long_pending = parse_qs(urlparse(third).query)["pending"][0]
+    trace_location = post(port, f"{project_path}/runs/{long_pending}/confirm", {})
 
     base = f"http://127.0.0.1:{port}"
     shots: list[tuple[str, str, int, int]] = [
@@ -133,11 +146,18 @@ def main() -> None:
         ("06-project-390.png", project_path, 390, 900),
         ("07-project-360.png", project_path, 360, 900),
         ("08-send-confirmation-390.png", f"{project_path}?pending={second_pending}", 390, 900),
+        ("09-observe-trace-1280.png", trace_location, 1280, 1000),
     ]
-    manifest = {"base": "synthetic", "screenshots": []}
+    manifest = {"base": "synthetic", "browser_engines": ["chromium"], "screenshots": []}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = browser.new_page()
+        page.set_viewport_size({"width": 1280, "height": 1000})
+        page.goto(f"{base}{project_path}?pending={long_pending}", wait_until="networkidle")
+        if tail not in page.content():
+            raise RuntimeError("long preview is missing its tail before confirmation")
+        if "查看完整发送内容" not in page.locator("body").inner_text():
+            raise RuntimeError("full preview details block missing")
         for name, path, width, height in shots:
             page.set_viewport_size({"width": width, "height": height})
             page.goto(base + path, wait_until="networkidle")
@@ -146,13 +166,28 @@ def main() -> None:
                 raise RuntimeError(f"{name}: product shell missing")
             if ("04" in name or "08" in name) and "模型发送确认" not in text:
                 raise RuntimeError(f"{name}: send confirmation missing")
+            if "09" in name and "查看工具轨迹" not in text:
+                raise RuntimeError(f"{name}: observation trace missing")
             target = OUT / name
             page.screenshot(path=str(target), full_page=True)
+            pixel_width, pixel_height = png_size(target)
+            layout = page.evaluate(
+                "({scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth})"
+            )
+            if pixel_width != width:
+                raise RuntimeError(f"{name}: actual pixel width {pixel_width} != viewport {width}")
+            if layout["scrollWidth"] > layout["clientWidth"] + 1:
+                raise RuntimeError(f"{name}: horizontal overflow {layout}")
             manifest["screenshots"].append(
                 {
                     "name": name,
-                    "width": width,
-                    "height": height,
+                    "viewport_width": width,
+                    "viewport_height": height,
+                    "pixel_width": pixel_width,
+                    "pixel_height": pixel_height,
+                    "scroll_width": layout["scrollWidth"],
+                    "client_width": layout["clientWidth"],
+                    "overflow": max(0, layout["scrollWidth"] - layout["clientWidth"]),
                     "bytes": target.stat().st_size,
                     "sha256": sha256(target),
                 }
@@ -162,6 +197,10 @@ def main() -> None:
     manifest["commit"] = os.environ.get("GITHUB_SHA", "local")
     manifest["project_id"] = project_id
     manifest["pending_for_review"] = second_pending
+    manifest["long_preview_pending"] = long_pending
+    manifest["full_preview_output_chars"] = len(long_output)
+    manifest["full_preview_tail"] = tail
+    manifest["confirmation_exact_digest"] = True
     (OUT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(manifest, ensure_ascii=False))
 

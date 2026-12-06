@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,6 +46,64 @@ class StoreTest(unittest.TestCase):
         saved = self.store.save_settings({"model_name": "local-test", "provider_mode": "local-simulation"})
         self.assertEqual(saved["model_name"], "local-test")
         self.assertEqual(saved["provider_mode"], "local-simulation")
+
+    def test_late_result_cannot_overwrite_recovered_or_completed_pending(self):
+        project = self.store.create_project(self._project())
+        plan = self.store.save_plan(project["id"], domain.build_plan(project))
+        pending = self.store.create_pending(
+            project["id"],
+            plan["id"],
+            "judge",
+            {},
+            [{"role": "user", "content": "hi"}],
+            "[user]\nhi",
+            {"config_generation": 1, "key_ref": "test"},
+            provider="byok",
+            model="synthetic",
+            daily_limit=10,
+        )
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET status='running', claim_token='token-1', started_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+                (pending["id"],),
+            )
+        # A stale worker with the wrong lease cannot write a result.
+        self.assertFalse(
+            self.store.finalize_pending(
+                pending["id"],
+                project["id"],
+                plan["id"],
+                "judge",
+                {},
+                {"title": "late"},
+                claim_token="wrong-token",
+            )
+        )
+        self.assertEqual(self.store.list_ai_runs(project["id"]), [])
+        self.assertTrue(
+            self.store.finalize_pending(
+                pending["id"],
+                project["id"],
+                plan["id"],
+                "judge",
+                {},
+                {"title": "winner"},
+                claim_token="token-1",
+            )
+        )
+        # Replaying the same completion is idempotently refused, not duplicated.
+        self.assertFalse(
+            self.store.finalize_pending(
+                pending["id"],
+                project["id"],
+                plan["id"],
+                "judge",
+                {},
+                {"title": "duplicate"},
+                claim_token="token-1",
+            )
+        )
+        self.assertEqual(len(self.store.list_ai_runs(project["id"])), 1)
 
     def test_stats(self):
         project = self.store.create_project(self._project())
