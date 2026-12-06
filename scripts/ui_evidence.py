@@ -163,6 +163,7 @@ def main() -> None:
     manifest["project_id"] = project_id
     manifest["pending_for_review"] = second_pending
     (OUT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(manifest, ensure_ascii=False))
 
     stub.shutdown()
     stub.server_close()
