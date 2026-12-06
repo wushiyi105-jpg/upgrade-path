@@ -195,7 +195,7 @@ class StoreTest(unittest.TestCase):
 
     def test_multistep_pending_attempt_still_counts_against_budget(self):
         project, plan, settings = self._byok_setup(daily_limit=1)
-        pending = self._pending(project, plan, settings)
+        pending = self._pending(project, plan, settings, capability="observe")
         claimed = self.store.claim_pending(pending["id"], project["id"])
         self.assertEqual(self.store.remote_attempts_today(), 1)
         self.assertTrue(
@@ -239,7 +239,13 @@ class StoreTest(unittest.TestCase):
         first = self._pending(project, plan, settings, messages=[{"role": "user", "content": "one"}])
         claimed = self.store.claim_pending(first["id"], project["id"])
         self.assertTrue(self.store.fail_pending(first["id"], "synthetic failure", claim_token=claimed["claim_token"]))
-        second = self._pending(project, plan, settings, messages=[{"role": "user", "content": "two"}])
+        second = self._pending(
+            project,
+            plan,
+            settings,
+            capability="observe",
+            messages=[{"role": "user", "content": "two"}],
+        )
         claimed = self.store.claim_pending(second["id"], project["id"])
         self.assertTrue(
             self.store.advance_observe_pending(

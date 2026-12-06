@@ -58,12 +58,19 @@ def _trace(value: object) -> list:
     return parsed if isinstance(parsed, list) else []
 
 
+def _legacy_reason() -> str:
+    return (
+        "旧版待确认记录缺少可信项目快照/摘要或逐步观察授权，"
+        "已安全失效；请重新预览"
+    )
+
+
 def _untrusted_reason(row: Any) -> str:
     try:
         if int(row["preview_schema"] or 0) != PREVIEW_SCHEMA:
-            return "旧版待确认记录缺少可信预览版本，已安全失效；请重新预览"
+            return _legacy_reason()
     except (KeyError, TypeError, ValueError):
-        return "旧版待确认记录缺少可信预览版本，已安全失效；请重新预览"
+        return _legacy_reason()
 
     project = _object(row["project_snapshot"])
     project_digest = str(row["project_digest"] or "")
