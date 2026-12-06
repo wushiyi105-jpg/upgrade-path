@@ -28,16 +28,71 @@ OUT = ROOT / "artifacts" / "ui-evidence"
 class StubModel(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(length)
-        content = json.dumps(
-            {
-                "title": "模型判断",
-                "summary": "合成端点返回：该升级应先灰度，并补齐兼容性验证。",
-                "bullets": ["主版本跳跃带来破坏性风险", "验证状态尚未通过", "回滚脚本需先演练"],
-                "next_action": "先完成兼容性验证，再灰度 5%",
-            },
-            ensure_ascii=False,
-        )
+        raw_body = self.rfile.read(length).decode("utf-8")
+        request = json.loads(raw_body)
+        messages = request.get("messages") or []
+        prompt = "\n".join(str(message.get("content", "")) for message in messages)
+        if '"capability": "observe"' in prompt:
+            if '"step": 1' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_validation_output",
+                        "arguments": {},
+                        "decision": "先读取粘贴的验证输出",
+                        "reason": "工具观察必须先取得实际 PASS/FAIL",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"step": 3' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "finish",
+                        "arguments": {},
+                        "decision": "已取得实际工具观察，结束并保留计划版本",
+                        "reason": "两步只读观察足够",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"status": "pass"' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_plan",
+                        "arguments": {},
+                        "decision": "验证通过，读取计划并建议灰度 5%",
+                        "reason": "实际观察为 pass",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"status": "fail"' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_dependencies",
+                        "arguments": {},
+                        "decision": "验证失败，读取依赖定位失败项并先修复",
+                        "reason": "实际观察为 fail",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "tool": "finish",
+                        "arguments": {},
+                        "decision": "证据不足，结束并请求补充测试输出",
+                        "reason": "没有足够的实际观察",
+                    },
+                    ensure_ascii=False,
+                )
+        else:
+            content = json.dumps(
+                {
+                    "title": "模型判断",
+                    "summary": "合成端点返回：该升级应先灰度，并补齐兼容性验证。",
+                    "bullets": ["主版本跳跃带来破坏性风险", "验证状态尚未通过", "回滚脚本需先演练"],
+                    "next_action": "先完成兼容性验证，再灰度 5%",
+                },
+                ensure_ascii=False,
+            )
         body = json.dumps(
             {
                 "choices": [{"message": {"content": content}}],

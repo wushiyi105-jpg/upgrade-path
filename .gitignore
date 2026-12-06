@@ -4,3 +4,6 @@ __pycache__/
 data/
 .byok.key
 *.byok.key
+
+*.egg-info/
+artifacts/

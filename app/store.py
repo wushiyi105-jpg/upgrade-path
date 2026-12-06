@@ -27,6 +27,16 @@ def _id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def plan_digest(plan: dict[str, Any]) -> str:
+    """Stable digest of the exact plan JSON used for a preview."""
+    canonical = json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class PlanConflictError(ValueError):
+    """The plan changed after a preview or while a model request was in flight."""
+
+
 class Store:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or os.environ.get("APP_DB", "data/app.db"))
@@ -72,6 +82,7 @@ class Store:
                     decision TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     data TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -100,6 +111,9 @@ class Store:
                     messages TEXT NOT NULL,
                     preview TEXT NOT NULL,
                     request_json TEXT NOT NULL,
+                    plan_version INTEGER NOT NULL DEFAULT 0,
+                    plan_digest TEXT NOT NULL DEFAULT '',
+                    plan_snapshot TEXT NOT NULL DEFAULT '{}',
                     provider TEXT NOT NULL,
                     model TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -122,12 +136,16 @@ class Store:
                 """
             )
             for table, column, ddl in (
+                ("plans", "version", "INTEGER NOT NULL DEFAULT 1"),
                 ("ai_runs", "provider", "TEXT NOT NULL DEFAULT 'local'"),
                 ("ai_runs", "model", "TEXT NOT NULL DEFAULT ''"),
                 ("ai_runs", "latency_ms", "INTEGER NOT NULL DEFAULT 0"),
                 ("ai_runs", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("ai_runs", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("pending_runs", "claim_token", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_runs", "plan_version", "INTEGER NOT NULL DEFAULT 0"),
+                ("pending_runs", "plan_digest", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_runs", "plan_snapshot", "TEXT NOT NULL DEFAULT '{}'"),
             ):
                 existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
                 if column not in existing:
@@ -190,7 +208,7 @@ class Store:
         now = _now()
         with self._db() as conn:
             conn.execute(
-                "INSERT INTO plans (id,project_id,score,decision,summary,data,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO plans (id,project_id,score,decision,summary,data,version,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     plan_id,
                     project_id,
@@ -198,6 +216,7 @@ class Store:
                     plan.get("decision", "canary"),
                     plan.get("summary", ""),
                     json.dumps(plan, ensure_ascii=False),
+                    1,
                     now,
                     now,
                 ),
@@ -205,23 +224,57 @@ class Store:
             conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
         return self.get_plan(plan_id)  # type: ignore[return-value]
 
-    def update_plan(self, plan_id: str, plan: dict[str, Any]) -> dict[str, Any]:
+    def update_plan(
+        self,
+        plan_id: str,
+        plan: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+        expected_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Update a plan with an optional compare-and-swap guard.
+
+        Every successful update increments ``version``.  A caller that read a
+        plan for a preview can pass the version and digest it actually used; a
+        concurrent edit then raises ``PlanConflictError`` instead of being
+        overwritten by stale data.
+        """
         now = _now()
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT version,data FROM plans WHERE id=?", (plan_id,)
+            ).fetchone()
+            if not row:
+                raise PlanConflictError("计划不存在")
+            current_version = int(row["version"])
+            current_digest = plan_digest(json.loads(row["data"]))
+            if expected_version is not None and current_version != int(expected_version):
+                raise PlanConflictError(
+                    f"计划已更新（当前 v{current_version}，预览 v{expected_version}），旧结果未写入"
+                )
+            if expected_digest is not None and current_digest != expected_digest:
+                raise PlanConflictError("计划内容摘要已变化，旧结果未写入")
+            next_version = current_version + 1
             conn.execute(
-                "UPDATE plans SET score=?,decision=?,summary=?,data=?,updated_at=? WHERE id=?",
+                "UPDATE plans SET score=?,decision=?,summary=?,data=?,version=?,updated_at=? WHERE id=?",
                 (
                     int(plan.get("score", 0)),
                     plan.get("decision", "canary"),
                     plan.get("summary", ""),
                     json.dumps(plan, ensure_ascii=False),
+                    next_version,
                     now,
                     plan_id,
                 ),
             )
-            row = conn.execute("SELECT project_id FROM plans WHERE id=?", (plan_id,)).fetchone()
-            if row:
-                conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, row["project_id"]))
+            project = conn.execute(
+                "SELECT project_id FROM plans WHERE id=?", (plan_id,)
+            ).fetchone()
+            if project:
+                conn.execute(
+                    "UPDATE projects SET updated_at=? WHERE id=?", (now, project["project_id"])
+                )
         return self.get_plan(plan_id)  # type: ignore[return-value]
 
     def get_plan(self, plan_id: str) -> dict[str, Any] | None:
@@ -454,16 +507,29 @@ class Store:
         provider: str,
         model: str,
         daily_limit: int,
+        plan_snapshot: dict[str, Any] | None = None,
+        plan_version: int | None = None,
+        plan_digest_value: str = "",
     ) -> dict[str, Any]:
         run_id = _id()
         now = _now()
+        if plan_snapshot is None or plan_version is None or not plan_digest_value:
+            plan_row = self.get_plan(plan_id)
+            if not plan_row:
+                raise ValueError("计划不存在")
+            if plan_snapshot is None:
+                plan_snapshot = plan_row["data"]
+            if plan_version is None:
+                plan_version = int(plan_row["version"])
+            if not plan_digest_value:
+                plan_digest_value = plan_digest(plan_snapshot)
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
             conn.execute(
-                "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,provider,model,status,error,created_at,expires_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,plan_version,plan_digest,plan_snapshot,provider,model,status,error,created_at,expires_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     project_id,
@@ -473,6 +539,9 @@ class Store:
                     json.dumps(messages, ensure_ascii=False),
                     preview,
                     json.dumps(request_json, ensure_ascii=False),
+                    int(plan_version),
+                    plan_digest_value,
+                    json.dumps(plan_snapshot, ensure_ascii=False),
                     provider,
                     model,
                     "pending",
@@ -541,6 +610,18 @@ class Store:
                 refuse("API Key 已变更，未发送；请重新预览，或回退本地能力")
             if int(request.get("config_generation", -1)) != generation:
                 refuse("模型配置已更新，未发送；请重新预览，或回退本地能力")
+            plan_row = conn.execute(
+                "SELECT version,data FROM plans WHERE id=?", (row["plan_id"],)
+            ).fetchone()
+            if not plan_row:
+                refuse("计划已不存在，未发送；请重新生成计划")
+            expected_version = int(row["plan_version"] or request.get("plan_version", 0))
+            expected_digest = str(row["plan_digest"] or request.get("plan_digest", ""))
+            current_digest = plan_digest(json.loads(plan_row["data"]))
+            if int(plan_row["version"]) != expected_version or current_digest != expected_digest:
+                refuse(
+                    "计划已更新，旧预览未发送；请重新预览，系统已保留当前计划"
+                )
             daily_limit = int(settings.get("daily_run_limit", 20))
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
@@ -591,6 +672,62 @@ class Store:
                 return False
             if claim_token and str(row["claim_token"]) != claim_token:
                 return False
+            plan_row = conn.execute(
+                "SELECT version,data FROM plans WHERE id=?", (plan_id,)
+            ).fetchone()
+            expected_version = int(row["plan_version"] or 0)
+            expected_digest = str(row["plan_digest"] or "")
+            if not plan_row:
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status IN ({})".format(
+                        ",".join("?" for _ in allowed_statuses)
+                    ),
+                    ("计划已不存在，结果未写入；当前计划已保留", now, run_id, *allowed_statuses),
+                )
+                return False
+            current_version = int(plan_row["version"])
+            current_digest = plan_digest(json.loads(plan_row["data"]))
+            if current_version != expected_version or current_digest != expected_digest:
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status IN ({})".format(
+                        ",".join("?" for _ in allowed_statuses)
+                    ),
+                    (
+                        (
+                            f"计划已更新（当前 v{current_version}，预览 v{expected_version}），"
+                            "旧结果未写入；当前计划已保留，请重新运行"
+                        ),
+                        now,
+                        run_id,
+                        *allowed_statuses,
+                    ),
+                )
+                return False
+            if plan_update is not None:
+                cursor = conn.execute(
+                    "UPDATE plans SET score=?,decision=?,summary=?,data=?,version=version+1,updated_at=?"
+                    " WHERE id=? AND version=?",
+                    (
+                        int(plan_update.get("score", 0)),
+                        plan_update.get("decision", "canary"),
+                        plan_update.get("summary", ""),
+                        json.dumps(plan_update, ensure_ascii=False),
+                        now,
+                        plan_id,
+                        expected_version,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.execute(
+                        "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                        " WHERE id=? AND status IN ({})".format(
+                            ",".join("?" for _ in allowed_statuses)
+                        ),
+                        ("计划在提交时发生变化，结果未写入；当前计划已保留", now, run_id, *allowed_statuses),
+                    )
+                    return False
             rid = _id()
             conn.execute(
                 "INSERT INTO ai_runs (id,project_id,plan_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
@@ -610,18 +747,6 @@ class Store:
                     now,
                 ),
             )
-            if plan_update is not None:
-                conn.execute(
-                    "UPDATE plans SET score=?,decision=?,summary=?,data=?,updated_at=? WHERE id=?",
-                    (
-                        int(plan_update.get("score", 0)),
-                        plan_update.get("decision", "canary"),
-                        plan_update.get("summary", ""),
-                        json.dumps(plan_update, ensure_ascii=False),
-                        now,
-                        plan_id,
-                    ),
-                )
             conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
             placeholders = ",".join("?" for _ in allowed_statuses)
             params: list[Any] = [now, run_id, *allowed_statuses]
@@ -712,6 +837,7 @@ class Store:
             "decision": row["decision"],
             "summary": row["summary"],
             "data": data,
+            "version": int(row["version"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -744,6 +870,9 @@ class Store:
             "messages": json.loads(row["messages"]),
             "preview": row["preview"],
             "request": json.loads(row["request_json"]),
+            "plan_version": int(row["plan_version"]),
+            "plan_digest": row["plan_digest"],
+            "plan_snapshot": json.loads(row["plan_snapshot"]),
             "provider": row["provider"],
             "model": row["model"],
             "status": row["status"],

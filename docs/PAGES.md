@@ -25,7 +25,7 @@
 
 1. `/projects/new` 保存项目，跳到 `/projects/<id>`。
 2. 生成计划后运行判断/解释/生成；本地模式立即写运行记录，BYOK 模式先到发送确认。
-3. 工具观察粘贴输出，只读工具轨迹展示 `read_validation_output` 和按结果选择的下一步。
+3. 工具观察粘贴输出；BYOK 展示最多 3 步模型工具轨迹（实际工具返回、决策与终止原因），本地回退明确标注 `model_driven=false`。
 4. 确认发送展示完整消息和摘要；确认时复核配置代与 Key 指纹。
 5. `/projects/<id>/export` 导出可复核 JSON，不包含 API Key。
 

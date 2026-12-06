@@ -1,4 +1,4 @@
-# Upgrade Path 商用交付对照（0.3.1）
+# Upgrade Path 商用交付对照（0.3.2）
 
 对照 `D:\agent-portfolio\新项目立项与商用交付标准.md` v1.4。这里记录实际路径、已实现证据和仍未关闭的边界，不能把“有页面”当成“商用验收通过”。
 
@@ -8,6 +8,21 @@
 - 首版主流程：新建项目 -> 生成迁移计划 -> 判断/解释/生成 -> 工具观察 -> 导出；BYOK 是可选分支，先预览再确认。
 - 再次打开入口：项目台 `/` 的项目列表和最近能力运行记录；项目详情 `/projects/<id>` 固定链接。
 - 明确不做：不改生产仓库、不执行粘贴命令、不做多人权限与账单。
+
+## 结构与依赖对照
+
+| 标准层 | 本项目实际路径 | 状态 |
+|---|---|---|
+| 领域 | `app/domain.py`：版本、依赖、风险评分、计划、任务和观察规则，纯函数 | 已实现；没有独立 `domain/` 目录 |
+| 用例 | `app/server.py` 的 POST 分支与 `app/store.py` 的领取/终态事务；`app/ai.py` 组织能力 | 部分实现；没有独立 `app/` 用例层，路由仍承担编排 |
+| 端口 | `app/model.py:complete` 是受控模型调用函数；`app/store.py` 暴露存储方法 | 部分实现；没有独立 `ports/` 协议目录 |
+| 适配器 | `app/store.py`（SQLite）、`app/model.py`（OpenAI 兼容 HTTP）、`app/security.py`（AES-GCM） | 已实现；直接注入 HTTP 处理器 |
+| 接口 | `app/server.py`（HTML/JSON 路由）、`app/cli.py`（CLI）、`app/domain.py`（业务结果） | 已实现；没有 FastAPI |
+| 迁移 | `app/store.py:_init` 的建表与 `ALTER TABLE` 兼容旧库 | 部分实现；**没有 Alembic 版本化迁移** |
+| 依赖 | `pyproject.toml` 运行依赖 + `uv.lock`；dev 组含 ruff 与 JUnit reporter | 已实现；CI 用 `uv sync --locked` |
+| 主流程/导出 | `tests/test_server.py` 合成 HTTP 主流程；`/projects/<id>/export` JSON；UI 证据脚本 | 已实现；真实用户试用与真实模型验收未完成 |
+
+明确保留的未完成项：独立 `ports/` 与 `adapters/` 目录、Alembic 迁移、登录/多人权限、生产执行器。它们没有被现有页面或文档冒充为已完成。
 
 ## 页面与用户
 
@@ -29,6 +44,8 @@
 - SQLite 表：`projects`、`plans`、`tasks`、`ai_runs`、`pending_runs`、`settings`；稳定 ID、外键、唯一约束和服务层校验在 `app/store.py`。
 - 事务：设置保存、预览创建、确认领取、结果 + 终态写回使用 `BEGIN IMMEDIATE`。确认后的 `claim_token` 与 `status='running'` 是唯一写回条件，迟到结果不能覆盖已恢复的 failed/expired 或已完成行。
 - 配置代：每次保存设置递增 `config_generation`，预览保存代次、Key 指纹、端点、模型、输出上限和内容摘要；确认时在同一事务内复核，任一变化即拒绝发送。
+- 计划版本：每个计划有单调 `version` 与内容 SHA-256；预览把版本/摘要写入待确认发送，确认和最终写回都在 `BEGIN IMMEDIATE` 内比较。预览后、模型在途或读取与提交之间修改计划时，旧结果被拒绝并保留当前计划，返回失败记录而不是覆盖。
+- 工具规划：BYOK 观察最多 3 个模型步骤，只允许四个登记只读工具；每一步记录输入摘要、模型输出、工具实际返回、决策与终止原因，模型不能改写用户粘贴的观察文本或直接写计划。
 - 迁移：当前是单文件 SQLite 初始化 + `ALTER TABLE` 兼容旧库，没有 Alembic。`uv.lock` 已提交，CI 运行 `uv lock --check` 并用 3.10/3.12 测试。
 - 保留/删除：本机数据目录由 `--db`/`APP_DB` 指定；清空 Key 只删除 `api_key_enc`/`key_hint`，不删除业务记录。没有自动保留期和删除工作流。
 
@@ -36,16 +53,16 @@
 
 - 四项能力：判断、解释、生成、工具观察；本地确定性回退和 BYOK 共用同一业务结果结构。
 - 工具注册表：`app/tools.py` 只登记 `read_project`、`read_plan`、`read_dependencies`、`read_validation_output`，全部只读；不接受 shell、URL、SQL 或任意可调用对象。
-- 观察轨迹：先读粘贴输出，PASS 进入 `read_plan` 并建议灰度，FAIL 进入 `read_dependencies` 并建议先修复，部分证据进入 `read_project` 并建议补充；页面展示两步轨迹。
-- 模型边界：合成 OpenAI-compatible HTTP 端点验证请求/响应、失败、超时和回退；不使用真实 Key。模型输出只生成草稿/建议，计划变更要用户确认后才写入。
+- 观察轨迹：BYOK 走 `app/ai.py:observe_model_loop` 的受限模型循环，模型依据上一步实际工具返回选择下一步；本地 PASS/FAIL/部分结果规则保留为 `model_driven=false` 的回退。页面展示工具、决策和终止原因，测试用两种观察证明 `read_plan` 与 `read_dependencies` 的不同选择。
+- 模型边界：合成 OpenAI-compatible HTTP 端点验证请求/响应、非法工具、预算、超时和回退；不使用真实 Key。模型输出只生成草稿/建议，计划变更要用户确认后才写入。
 - 不做：模型结果直接付款、发送、改权限或执行生产命令。
 
 ## 验证与证据
 
-- 远端 CI 运行 Python 3.10/3.12：领域、存储、HTTP 流程、合成模型端点、工具注册表、完整预览与迟到写回测试。
-- wheel job：构建 wheel 后在源码树外安装并检查 CLI/模块导入。
-- UI：Chromium 1280/768/390/360，记录 viewport 与 PNG 实际像素宽高、`scrollWidth/clientWidth`、长输出尾部可见、发送确认摘要和工具轨迹截图。
-- 本机复验：只做 `compileall`、`ruff`、`uv lock --check`；不在本机运行项目 pytest/E2E，不把本机结果冒充远端门禁。
+- 远端 CI 用 `uv sync --locked` 安装锁定依赖，运行 Python 3.10/3.12 的 JUnit 测试：领域、存储、HTTP 流程、合成模型端点、工具注册表、完整预览、计划版本冲突与迟到写回测试。
+- 两个 Python 版本分别上传可下载 JUnit artifact；wheel job 构建后在源码树外安装并检查 CLI/模块导入。
+- UI：Chromium 1280/768/390/360，记录 viewport 与 PNG 实际像素宽高、`scrollWidth/clientWidth`、长输出尾部可见、发送确认摘要和模型工具轨迹截图。
+- 本地复验：只做 `compileall`、`ruff`、`uv lock --check`；不在本机运行项目 unittest/E2E，不把本机结果冒充远端门禁。
 
 ## 仍未关闭
 

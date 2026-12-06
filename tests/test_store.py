@@ -1,10 +1,11 @@
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app import ai, domain
-from app.store import Store
+from app.store import PlanConflictError, Store, plan_digest
 
 
 class StoreTest(unittest.TestCase):
@@ -104,6 +105,57 @@ class StoreTest(unittest.TestCase):
             )
         )
         self.assertEqual(len(self.store.list_ai_runs(project["id"])), 1)
+
+    def test_plan_version_compare_and_finalize_conflict(self):
+        project = self.store.create_project(self._project())
+        plan = self.store.save_plan(project["id"], domain.build_plan(project))
+        self.assertEqual(plan["version"], 1)
+        pending = self.store.create_pending(
+            project["id"],
+            plan["id"],
+            "observe",
+            {"output": "PASS test_contract"},
+            [{"role": "user", "content": "hi"}],
+            "[user]\nhi",
+            {"plan_version": 1, "plan_digest": plan_digest(plan["data"])},
+            provider="byok",
+            model="synthetic",
+            daily_limit=10,
+        )
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET status='running', claim_token='token-2', started_at=? WHERE id=?",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"), pending["id"]),
+            )
+        changed = self.store.update_plan(
+            plan["id"],
+            domain.toggle_task(plan["data"], 0),
+            expected_version=1,
+            expected_digest=plan_digest(plan["data"]),
+        )
+        self.assertEqual(changed["version"], 2)
+        with self.assertRaisesRegex(PlanConflictError, "计划已更新"):
+            self.store.update_plan(
+                plan["id"],
+                domain.toggle_task(plan["data"], 1),
+                expected_version=1,
+                expected_digest=plan_digest(plan["data"]),
+            )
+        self.assertFalse(
+            self.store.finalize_pending(
+                pending["id"],
+                project["id"],
+                plan["id"],
+                "observe",
+                {"output": "PASS test_contract"},
+                {"title": "stale"},
+                claim_token="token-2",
+                plan_update={"score": 0, "decision": "go", "summary": "stale", "tasks": []},
+            )
+        )
+        self.assertEqual(self.store.list_ai_runs(project["id"]), [])
+        self.assertEqual(self.store.latest_plan(project["id"])["version"], 2)
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "failed")
 
     def test_stats(self):
         project = self.store.create_project(self._project())

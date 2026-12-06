@@ -28,6 +28,210 @@ SYSTEM_PROMPT = """你是 Upgrade Path 的升级迁移评审助手。你只基�
 - code: 可选字符串；只有“生成”能力可以放迁移命令，其他能力留空
 风险判断必须说明主版本、破坏性标记、依赖数量和验证状态的影响。不能把未运行的验证说成通过。"""
 
+MAX_MODEL_STEPS = 3
+
+OBSERVE_SYSTEM_PROMPT = """你是 Upgrade Path 的有界工具规划器。你只能从给定的只读业务工具中选择下一步，或选择 finish 结束。
+必须只输出一个 JSON 对象，不要 Markdown 代码围栏，不要额外解释。格式：
+{"tool":"read_validation_output|read_project|read_plan|read_dependencies|finish","arguments":{},"decision":"不超过 160 字的判断","reason":"不超过 200 字的依据"}
+- 只能使用 available_tools 中登记的工具，不得请求 shell、SQL、URL、写文件或任意代码。
+- 工具返回的 observation 是唯一事实来源；不得虚构工具没有返回的内容。
+- 在 finish 之前必须至少调用一次 read_validation_output，不要把用户粘贴的输出改写成别的文本。
+- 最多 3 个模型步骤；收到足够证据后立即 finish，并在 decision 中写清下一步和停止原因。
+- 用户确认后才允许把计划变更写入；你没有写权限。"""
+
+
+class ModelPlanError(ValueError):
+    """The model requested an invalid or unbounded planning action."""
+
+
+def _bounded_plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "score": plan.get("score"),
+        "risk": plan.get("risk"),
+        "decision": plan.get("decision"),
+        "summary": plan.get("summary"),
+        "verification": plan.get("verification", {}),
+        "findings": plan.get("findings", [])[:8],
+        "tasks": plan.get("tasks", [])[:16],
+    }
+
+
+def build_observe_step_messages(
+    project: dict[str, Any],
+    plan: dict[str, Any],
+    output: str,
+    trace: list[dict[str, Any]],
+    step: int,
+) -> list[dict[str, str]]:
+    """Build one bounded prompt for the model-driven observation loop."""
+    context = {
+        "capability": "observe",
+        "step": step,
+        "max_steps": MAX_MODEL_STEPS,
+        "project": {
+            "name": project.get("name"),
+            "repo": project.get("repo"),
+            "package_manager": project.get("package_manager"),
+            "current_version": project.get("current_version"),
+            "target_version": project.get("target_version"),
+            "dependencies": project.get("dependencies", []),
+        },
+        "plan": _bounded_plan_summary(plan),
+        "tool_output": str(output or "")[:20000],
+        "available_tools": tools.TOOL_SPECS,
+        "observations": trace,
+    }
+    return [
+        {"role": "system", "content": OBSERVE_SYSTEM_PROMPT},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+    ]
+
+
+def parse_planning_output(content: str) -> dict[str, Any]:
+    """Parse and validate one model planning action."""
+    text = str(content or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:].lstrip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ModelPlanError("模型没有返回 JSON 工具计划")
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ModelPlanError("模型工具计划不是有效 JSON") from exc
+    if not isinstance(payload, dict):
+        raise ModelPlanError("模型工具计划必须是 JSON 对象")
+    name = payload.get("tool")
+    if not isinstance(name, str) or not name:
+        raise ModelPlanError("模型工具计划缺少 tool")
+    arguments = payload.get("arguments", {})
+    if not isinstance(arguments, dict):
+        raise ModelPlanError("模型工具参数必须是 JSON 对象")
+    return {
+        "tool": name,
+        "arguments": arguments,
+        "decision": str(payload.get("decision", ""))[:500],
+        "reason": str(payload.get("reason", ""))[:800],
+    }
+
+
+def _observation_summary(entry: dict[str, Any]) -> str:
+    observation = entry.get("observation", {})
+    return str(
+        observation.get("summary")
+        or observation.get("status")
+        or observation.get("decision")
+        or ""
+    )
+
+
+def _finish_result(
+    action: dict[str, Any], trace: list[dict[str, Any]], termination: str
+) -> dict[str, Any]:
+    last = trace[-1] if trace else {}
+    summary = action.get("decision") or _observation_summary(last) or "模型未提供结论"
+    notes = last.get("observation", {}).get("notes", [])
+    bullets = notes[:8] if isinstance(notes, list) and notes else [
+        f"模型采用 {len(trace)} 步工具轨迹后结束。",
+        f"终止原因：{termination}。",
+    ]
+    return {
+        "capability": "observe",
+        "title": "工具观察",
+        "summary": summary,
+        "bullets": bullets,
+        "confidence": 0.78,
+        "next_action": summary,
+        "next_tool": "finish",
+        "trace": trace,
+        "model_driven": True,
+        "termination": termination,
+        "steps": len(trace),
+    }
+
+
+def observe_model_loop(
+    project: dict[str, Any],
+    plan: dict[str, Any],
+    output: str,
+    complete_fn: Any,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, int]]:
+    """Run a bounded model -> registered tool -> observation loop.
+
+    ``complete_fn`` performs one controlled HTTP request and returns an object
+    with ``content``.  The model never receives a shell or a write tool.  The
+    plan is only updated in memory here; the caller commits it through the
+    version-checked pending transaction after confirmation.
+    """
+    current = plan
+    trace: list[dict[str, Any]] = []
+    usage = {"input_tokens": 0, "output_tokens": 0, "latency_ms": 0, "calls": 0}
+    for step in range(1, MAX_MODEL_STEPS + 1):
+        messages = build_observe_step_messages(project, current, output, trace, step)
+        result = complete_fn(messages)
+        usage["input_tokens"] += max(0, int(getattr(result, "input_tokens", 0)))
+        usage["output_tokens"] += max(0, int(getattr(result, "output_tokens", 0)))
+        usage["latency_ms"] += max(0, int(getattr(result, "latency_ms", 0)))
+        usage["calls"] += 1
+        action = parse_planning_output(getattr(result, "content", ""))
+        tool_name = action["tool"]
+        request_record = {
+            "step": step,
+            "tool_output_chars": len(str(output or "")),
+            "previous_tools": [entry.get("tool") for entry in trace],
+            "messages_digest": messages_digest(messages),
+            "model_output": str(getattr(result, "content", ""))[:2000],
+        }
+        if tool_name == "finish":
+            if not any(entry.get("tool") == "read_validation_output" for entry in trace):
+                raise ModelPlanError("finish 前必须先观察一次 read_validation_output")
+            trace.append(
+                {
+                    "step": step,
+                    "tool": "finish",
+                    "arguments": {},
+                    "observation": {"summary": action["decision"] or "模型结束"},
+                    "decision": action["decision"],
+                    "reason": action["reason"],
+                    "termination": "finish",
+                    "input": request_record,
+                }
+            )
+            return current, _finish_result(action, trace, "finish"), usage
+        if tool_name not in tools.TOOL_NAMES:
+            raise ModelPlanError(f"模型请求了未登记工具：{tool_name}")
+        arguments = action["arguments"]
+        if tool_name == "read_validation_output":
+            supplied = arguments.get("output")
+            if supplied is not None and str(supplied) != str(output or ""):
+                raise ModelPlanError("模型试图改写用户粘贴的验证输出，已拒绝")
+            actual_output = str(output or "")
+        else:
+            if arguments:
+                raise ModelPlanError(f"{tool_name} 不接受模型参数")
+            actual_output = ""
+        raw = tools.execute(tool_name, project, current, actual_output)
+        if tool_name == "read_validation_output":
+            current = raw["plan_after"]
+            observation = raw["observation"]
+        else:
+            observation = raw
+        trace.append(
+            {
+                "step": step,
+                "tool": tool_name,
+                "arguments": {"chars": len(actual_output)} if tool_name == "read_validation_output" else {},
+                "observation": observation,
+                "decision": action["decision"],
+                "reason": action["reason"],
+                "termination": "",
+                "input": request_record,
+            }
+        )
+    raise ModelPlanError("模型工具循环超过 3 步，已停止且未写入计划")
+
 
 def _finding_lines(plan: dict[str, Any]) -> list[str]:
     findings = plan.get("findings", [])
@@ -124,6 +328,8 @@ def observe(project: dict[str, Any], plan: dict[str, Any], output: str) -> tuple
         "next_action": next_action,
         "next_tool": trace[-1]["tool"] if trace else "",
         "trace": trace,
+        "model_driven": False,
+        "termination": "local_rule",
     }
     return updated, result
 

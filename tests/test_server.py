@@ -19,12 +19,21 @@ class ModelHandler(BaseHTTPRequestHandler):
     auth_headers: ClassVar[list] = []
     slow = False
     fail = False
+    observe_mode = False
+    illegal_tool = False
+    block_event = None
+    entered_event = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
-        type(self).calls.append(json.loads(raw))
+        request = json.loads(raw)
+        type(self).calls.append(request)
         type(self).auth_headers.append(self.headers.get("Authorization", ""))
+        if type(self).entered_event is not None:
+            type(self).entered_event.set()
+        if type(self).block_event is not None:
+            type(self).block_event.wait(5)
         if type(self).slow:
             time.sleep(1.5)
         if type(self).fail:
@@ -38,15 +47,73 @@ class ModelHandler(BaseHTTPRequestHandler):
             except BrokenPipeError:
                 pass
             return
-        content = json.dumps(
-            {
-                "title": "模型判断",
-                "summary": "这是合成端点返回的判断。",
-                "bullets": ["风险来自主版本跳跃", "验证状态尚未通过"],
-                "next_action": "先补兼容性验证",
-            },
-            ensure_ascii=False,
-        )
+        prompt = "\n".join(str(message.get("content", "")) for message in request.get("messages", []))
+        if type(self).observe_mode:
+            if type(self).illegal_tool:
+                content = json.dumps(
+                    {"tool": "run_shell", "arguments": {"cmd": "rm -rf /"}, "decision": "越权"},
+                    ensure_ascii=False,
+                )
+            elif '"step": 1' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_validation_output",
+                        "arguments": {},
+                        "decision": "先读取实际输出",
+                        "reason": "需要真实 PASS/FAIL",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"step": 3' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "finish",
+                        "arguments": {},
+                        "decision": "已取得实际观察，结束",
+                        "reason": "工具返回足够",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"status": "pass"' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_plan",
+                        "arguments": {},
+                        "decision": "通过，读取计划并建议灰度",
+                        "reason": "实际观察 pass",
+                    },
+                    ensure_ascii=False,
+                )
+            elif '"status": "fail"' in prompt:
+                content = json.dumps(
+                    {
+                        "tool": "read_dependencies",
+                        "arguments": {},
+                        "decision": "失败，读取依赖先修复",
+                        "reason": "实际观察 fail",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "tool": "finish",
+                        "arguments": {},
+                        "decision": "证据不足，结束",
+                        "reason": "没有实际观察",
+                    },
+                    ensure_ascii=False,
+                )
+        else:
+            content = json.dumps(
+                {
+                    "title": "模型判断",
+                    "summary": "这是合成端点返回的判断。",
+                    "bullets": ["风险来自主版本跳跃", "验证状态尚未通过"],
+                    "next_action": "先补兼容性验证",
+                },
+                ensure_ascii=False,
+            )
         body = json.dumps(
             {
                 "choices": [{"message": {"content": content}}],
@@ -73,6 +140,10 @@ class ServerTest(unittest.TestCase):
         ModelHandler.auth_headers = []
         ModelHandler.slow = False
         ModelHandler.fail = False
+        ModelHandler.observe_mode = False
+        ModelHandler.illegal_tool = False
+        ModelHandler.block_event = None
+        ModelHandler.entered_event = None
         self.tmp = tempfile.TemporaryDirectory()
         server.STORE = Store(Path(self.tmp.name) / "app.db")
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -277,6 +348,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn("预算已用完", page)
 
     def test_long_tail_is_visible_and_exactly_sent(self):
+        ModelHandler.observe_mode = True
         self.assertEqual(self._configure_byok(daily=4)[0], 303)
         project_path = self._create_project()
         tail = "TAIL-MARKER-" + "z" * 120
@@ -294,13 +366,14 @@ class ServerTest(unittest.TestCase):
 
         status, _, location = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
         self.assertEqual(status, 303)
-        self.assertEqual(len(ModelHandler.calls), 1)
+        self.assertGreaterEqual(len(ModelHandler.calls), 1)
         sent = "\n".join(message["content"] for message in ModelHandler.calls[0]["messages"])
         self.assertIn(tail, sent)
         status, page, _ = self.request("GET", location)
         self.assertEqual(status, 200)
         self.assertIn("查看工具轨迹", page)
         self.assertIn("read_validation_output", page)
+        self.assertIn("决策", page)
 
     def test_config_change_after_preview_is_refused(self):
         self.assertEqual(self._configure_byok(daily=4)[0], 303)
@@ -313,6 +386,107 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("模型配置已更新", page)
         self.assertEqual(ModelHandler.calls, [])
+
+    def test_preview_plan_change_is_refused_before_request(self):
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        project_id = project_path.rsplit("/", 1)[1]
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        plan = server.STORE.latest_plan(project_id)
+        server.STORE.update_plan(plan["id"], server.domain.toggle_task(plan["data"], 0))
+        status, page, _ = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 400)
+        self.assertIn("计划已更新", page)
+        self.assertEqual(ModelHandler.calls, [])
+
+    def test_inflight_plan_change_is_refused_and_preserved(self):
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        project_id = project_path.rsplit("/", 1)[1]
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        ModelHandler.block_event = threading.Event()
+        ModelHandler.entered_event = threading.Event()
+        result = {}
+
+        def confirm():
+            result["response"] = self.request(
+                "POST", f"{project_path}/runs/{pending_id}/confirm"
+            )
+
+        thread = threading.Thread(target=confirm)
+        thread.start()
+        self.assertTrue(ModelHandler.entered_event.wait(2))
+        plan = server.STORE.latest_plan(project_id)
+        server.STORE.update_plan(plan["id"], server.domain.toggle_task(plan["data"], 1))
+        ModelHandler.block_event.set()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        status, _, redirect = result["response"]
+        self.assertEqual(status, 303)
+        status, page, _ = self.request("GET", redirect)
+        self.assertEqual(status, 200)
+        self.assertIn("计划已更新", page)
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
+        current = server.STORE.latest_plan(project_id)
+        self.assertEqual(current["version"], 2)
+        self.assertEqual(current["data"]["tasks"][1]["status"], "done")
+
+    def test_observe_model_drives_different_next_tools(self):
+        ModelHandler.observe_mode = True
+        self.assertEqual(self._configure_byok(daily=10)[0], 303)
+        project_path = self._create_project()
+        project_id = project_path.rsplit("/", 1)[1]
+
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract\nPASS test_rollback"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        self.assertEqual(self.request("POST", f"{project_path}/runs/{pending_id}/confirm")[0], 303)
+        runs = server.STORE.list_ai_runs(project_id)
+        self.assertEqual(len(runs), 1)
+        pass_trace = runs[0]["output"]["trace"]
+        self.assertTrue(runs[0]["output"]["model_driven"])
+        self.assertEqual(
+            [step["tool"] for step in pass_trace],
+            ["read_validation_output", "read_plan", "finish"],
+        )
+
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract\nFAIL test_serializer"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        self.assertEqual(self.request("POST", f"{project_path}/runs/{pending_id}/confirm")[0], 303)
+        fail_trace = server.STORE.list_ai_runs(project_id)[0]["output"]["trace"]
+        self.assertEqual(
+            [step["tool"] for step in fail_trace],
+            ["read_validation_output", "read_dependencies", "finish"],
+        )
+
+    def test_observe_rejects_unregistered_tool(self):
+        ModelHandler.observe_mode = True
+        ModelHandler.illegal_tool = True
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        project_id = project_path.rsplit("/", 1)[1]
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        status, _, redirect = self.request(
+            "POST", f"{project_path}/runs/{pending_id}/confirm"
+        )
+        self.assertEqual(status, 303)
+        status, page, _ = self.request("GET", redirect)
+        self.assertEqual(status, 200)
+        self.assertIn("未登记工具", page)
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
 
     def test_timeout_failure_can_fall_back_locally(self):
         ModelHandler.slow = True

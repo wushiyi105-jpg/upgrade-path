@@ -2,7 +2,7 @@
 
 A dependency and API migration desk: turn version changes into risk decisions, a six-phase task board, migration commands, and reviewable verification records.
 
-Version `0.3.1` is a runnable product slice, **not a formal commercial acceptance**.
+Version `0.3.2` is a runnable product slice, **not a formal commercial acceptance**.
 
 ## What it does
 
