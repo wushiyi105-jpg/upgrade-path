@@ -3,23 +3,24 @@
 - 版本：`0.4.0`
 - 状态：可运行产品切片，未正式验收
 - 分支：`codex/initial-build`
-- 代码 SHA：待本轮整改提交
+- 代码 SHA：`03dd4dd8a9d0a3d5e6a94c5fe293abe6aa8b915d`
 - 作者：罗之之（与用户全局署名偏好 `shiyi` 的冲突未静默改动，见整改报告）
 
 
-## 远端 CI 证据（上一版代码 SHA 825bae8）
+## 远端 CI 证据（代码 SHA 03dd4dd）
 
-> 以下为 0.3.2 基线，保留作为对照；0.4.0 的同 SHA CI、JUnit、UI 与迁移证据在整改报告和本轮 artifact 中。
-
-- CI run：`47630293157`，结论：全部通过
-- lint：`146021044289` 通过；`uv sync --locked` 后跑 `ruff check app tests`，`uv lock --check` 通过
-- test (3.10)：`146021044086` 通过，33 个 unittest 全通过，JUnit 已上传
-- test (3.12)：`146021044316` 通过，33 个 unittest 全通过，JUnit 已上传
-- wheel：`146021044313` 通过，`uv build --wheel` 后在源码树外安装并 `upgrade-path --help` / 模块导入成功
-- ui-evidence：`146021044342` 通过；Chromium 9 张截图，1280/768/390/360 实际像素宽与视口一致，横向溢出均为 0
-- JUnit artifact：3.10 `15979562230`，`1,400` bytes，digest `sha256:4726fd20b2666ad3ca117b21e3be5e2722998b954422f3546cfd21b18b4a37b2`；3.12 `15978933224`，`1,402` bytes，digest `sha256:31aefccc4f77653a8d85052754c6846ec483b11b2a51d8d1cb2936e19af2fc60`
-- UI artifact：`15979169129`，`3,404,199` bytes，digest `sha256:038170d820c3a25a2a2474e3a0cfad92f06cdc00f66ef995133c709ff389f38b`
-- UI manifest：`commit=825bae8...`，`full_preview_output_chars=3047`，尾部标记 `TAIL-UI-EVIDENCE-MUST-BE-VISIBLE`，`confirmation_exact_digest=true`
+- CI run：`47646331820`，结论：全部通过
+- lint：`146072023312` 通过；`uv sync --locked` 后跑 `ruff check app tests scripts migrations`，`uv lock --check` 通过
+- test (3.10)：`146072023399` 通过，36 个 unittest 全通过，JUnit 已上传
+- test (3.12)：`146072023262` 通过，36 个 unittest 全通过，JUnit 已上传
+- wheel：`146072023420` 通过；源码树外安装后导入 `app.server`、`app.tools`、`migrations`，并用 wheel 建库到 `0002_stepwise_pending`
+- migration：`146072023098` 通过；旧 0.3.2 样本升级到 `0002_stepwise_pending`，项目和计划保留，五个新列存在
+- ui-evidence：`146072023256` 通过；Chromium 12 张截图，宽度 1280/768/390/360 与实际像素一致，横向溢出均为 0
+- JUnit artifact：3.10 `15986421766`，`1,503` bytes，XML SHA-256 `2a38aa771c22dfcbc8332e3f514fef5dc4317d067a4e2027c40bc107b99e3d91`；3.12 `15985734894`，`1,508` bytes，XML SHA-256 `8aa18a7691547dd04857823fcd9ede275040768cbd7451a3af96dbed98e2a25c`
+- UI artifact：`15985869862`，`4,950,071` bytes；manifest SHA-256 `a9e1aa19c11d329b3ea90c00ce901f57b01f49f1f585c69a063bd29174dd4077`
+- Migration artifact：`15985214869`，`501` bytes；evidence SHA-256 `447067a6bd55ce8c98ef6cb9ba8a686ea874677b6f59c4380f82880f78e7b0a0`
+- UI manifest：`commit=03dd4dd...`，`full_preview_output_chars=3047`，尾部标记 `TAIL-UI-EVIDENCE-MUST-BE-VISIBLE`，`confirmation_exact_digest=true`，导出 `version=0.4.0` 且不含 `sk-`
+- UI 逐步截图：`10-observe-step1-1280.png`、`11-observe-step2-1280.png`、`12-observe-step3-390.png`，分别验证当前第 1/3、2/3、3/3 步
 
 ## 已实现
 
