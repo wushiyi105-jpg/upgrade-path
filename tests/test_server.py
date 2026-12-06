@@ -538,14 +538,14 @@ class ServerTest(unittest.TestCase):
         self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
         self.assertEqual(len(ModelHandler.calls), 1)
         second = server.STORE.get_pending(pending_id)
-        self.assertIn("read_validation_output", second["preview"])
-        self.assertNotIn("read_dependencies", second["preview"])
+        self.assertIn('"tool": "read_validation_output"', second["preview"])
+        self.assertNotIn('"tool": "read_dependencies"', second["preview"])
 
         self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
         self.assertEqual(len(ModelHandler.calls), 2)
         third = server.STORE.get_pending(pending_id)
         self.assertEqual(third["observe_step"], 3)
-        self.assertIn("read_dependencies", third["preview"])
+        self.assertIn('"tool": "read_dependencies"', third["preview"])
         self.assertEqual(ModelHandler.calls[1]["messages"], second["messages"])
 
     def test_project_change_after_preview_is_refused(self):

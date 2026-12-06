@@ -248,15 +248,16 @@ def main() -> None:
             text = page.locator("body").inner_text()
             if "Upgrade Path" not in text:
                 raise RuntimeError(f"{name}: product shell missing")
-            if ("04" in name or "08" in name) and "模型发送确认" not in text:
+            prefix = name.split("-", 1)[0]
+            if prefix in {"04", "08"} and "模型发送确认" not in text:
                 raise RuntimeError(f"{name}: send confirmation missing")
-            if "09" in name and "查看工具轨迹" not in text:
+            if prefix == "09" and "查看工具轨迹" not in text:
                 raise RuntimeError(f"{name}: observation trace missing")
-            if "10" in name and "当前第 1/3 步" not in text:
+            if prefix == "10" and "当前第 1/3 步" not in text:
                 raise RuntimeError(f"{name}: step-1 confirmation missing")
-            if "11" in name and "当前第 2/3 步" not in text:
+            if prefix == "11" and "当前第 2/3 步" not in text:
                 raise RuntimeError(f"{name}: step-2 confirmation missing")
-            if "12" in name and "当前第 3/3 步" not in text:
+            if prefix == "12" and "当前第 3/3 步" not in text:
                 raise RuntimeError(f"{name}: step-3 confirmation missing")
             target = OUT / name
             page.screenshot(path=str(target), full_page=True)
