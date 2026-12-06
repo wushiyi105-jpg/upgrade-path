@@ -95,7 +95,7 @@ def layout(title: str, body: str, active: str = "") -> str:
 <title>{esc(title)} · {esc(domain.TITLE)}</title>
 <style>
 :root{{--ink:#172033;--muted:#667085;--line:#e4e7ec;--paper:#f6f7f9;--brand:#165dff;--brand2:#0b3b9e;--red:#b42318;--amber:#b54708;--green:#067647}}
-*{{box-sizing:border-box}} body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
 .shell{{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}}
 .side{{background:#101828;color:#e4e7ec;padding:24px 18px;position:sticky;top:0;height:100vh}}
 .brand{{display:flex;gap:10px;align-items:center;margin-bottom:30px}} .mark{{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#7f56d9,#165dff);display:grid;place-items:center;font-weight:800;color:#fff}}
@@ -104,7 +104,7 @@ def layout(title: str, body: str, active: str = "") -> str:
 .side-note{{position:absolute;bottom:22px;left:18px;right:18px;color:#98a2b3;font-size:12px;line-height:1.5}}
 .main{{padding:28px 34px 50px;max-width:1280px;width:100%;margin:0 auto}}
 .top{{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:20px}} h1{{font-size:27px;margin:0 0 5px}} h2{{font-size:20px;margin:0 0 12px}} h3{{font-size:15px;margin:18px 0 8px}}
-.tag{{color:var(--muted);margin:0}} .muted{{color:var(--muted)}} .card{{background:#fff;border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0;box-shadow:0 8px 24px #1018280a}}
+.tag{{color:var(--muted);margin:0}} .muted{{color:var(--muted);overflow-wrap:anywhere}} .card{{background:#fff;border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0;box-shadow:0 8px 24px #1018280a}}
 .grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}} .two{{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.65fr);gap:16px}}
 .metric{{font-size:28px;font-weight:750;margin:2px 0}} .metric-label{{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}}
 .badge{{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:650;background:#eef2f6;color:#344054}} .badge.red{{background:#fee4e2;color:var(--red)}} .badge.amber{{background:#fef0c7;color:var(--amber)}} .badge.green{{background:#dcfae6;color:var(--green)}} .badge.blue{{background:#e0eaff;color:#175cd3}}
