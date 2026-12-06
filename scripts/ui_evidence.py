@@ -33,7 +33,7 @@ class StubModel(BaseHTTPRequestHandler):
         messages = request.get("messages") or []
         prompt = "\n".join(str(message.get("content", "")) for message in messages)
         if '"capability": "observe"' in prompt:
-            if '"step": 1' in prompt:
+            if '"step": 1, "max_steps": 3' in prompt:
                 content = json.dumps(
                     {
                         "tool": "read_validation_output",
@@ -43,7 +43,7 @@ class StubModel(BaseHTTPRequestHandler):
                     },
                     ensure_ascii=False,
                 )
-            elif '"step": 3' in prompt:
+            elif '"step": 3, "max_steps": 3' in prompt:
                 content = json.dumps(
                     {
                         "tool": "finish",

@@ -26,9 +26,9 @@ class ModelLoopTest(unittest.TestCase):
 
     def _complete(self, messages):
         prompt = "\n".join(message["content"] for message in messages)
-        if '"step": 1' in prompt:
+        if '"step": 1, "max_steps": 3' in prompt:
             action = {"tool": "read_validation_output", "arguments": {}}
-        elif '"step": 3' in prompt:
+        elif '"step": 3, "max_steps": 3' in prompt:
             action = {"tool": "finish", "arguments": {}, "decision": "结束并保留计划"}
         elif '"status": "pass"' in prompt:
             action = {"tool": "read_plan", "arguments": {}}
@@ -71,7 +71,7 @@ class ModelLoopTest(unittest.TestCase):
 
     def test_model_cannot_rewrite_the_observed_output(self):
         def rewrite(messages):
-            if '"step": 1' in "\n".join(message["content"] for message in messages):
+            if '"step": 1, "max_steps": 3' in "\n".join(message["content"] for message in messages):
                 return FakeResult(
                     json.dumps(
                         {

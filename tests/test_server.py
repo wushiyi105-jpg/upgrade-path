@@ -54,7 +54,7 @@ class ModelHandler(BaseHTTPRequestHandler):
                     {"tool": "run_shell", "arguments": {"cmd": "rm -rf /"}, "decision": "越权"},
                     ensure_ascii=False,
                 )
-            elif '"step": 1' in prompt:
+            elif '"step": 1, "max_steps": 3' in prompt:
                 content = json.dumps(
                     {
                         "tool": "read_validation_output",
@@ -64,7 +64,7 @@ class ModelHandler(BaseHTTPRequestHandler):
                     },
                     ensure_ascii=False,
                 )
-            elif '"step": 3' in prompt:
+            elif '"step": 3, "max_steps": 3' in prompt:
                 content = json.dumps(
                     {
                         "tool": "finish",
