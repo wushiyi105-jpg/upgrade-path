@@ -208,7 +208,7 @@ class StoreTest(unittest.TestCase):
                 step=2,
                 messages=[{"role": "user", "content": "next"}],
                 preview="[user]\nnext",
-                request_json={"plan_version": plan["version"]},
+                request_json=dict(pending["request"], plan_version=plan["version"]),
             )
         )
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "pending")
