@@ -80,7 +80,7 @@ def write_width_diagnostics(page, width: int, name: str) -> dict:
           const rows = [];
           for (const el of document.querySelectorAll('*')) {
             const r = el.getBoundingClientRect();
-            if (r.right > vw + 1 || r.width > vw + 1) {
+            if (r.right > vw + 1 || r.width > vw + 1 || el.scrollWidth > vw + 1) {
               rows.push({
                 tag: el.tagName.toLowerCase(),
                 cls: String(el.className || '').slice(0, 80),
