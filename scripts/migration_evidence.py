@@ -1,9 +1,10 @@
-"""CI evidence: upgrade real 0.3.1/0.3.2 legacy schemas and the attempt ledger.
+"""CI evidence: upgrade real legacy schemas and the preview-trust gate.
 
 This script does not call a model or run the product's test suite.  It creates
-the pre-Alembic schemas published by the 0.3.1 and 0.3.2 code, preserves rows,
-runs the same ``Store`` initialization used by the product, and records the
-result.  It also verifies that an unknown schema is rejected before any stamp.
+the pre-Alembic schemas published by the 0.3.1 and 0.3.2 code, an early 0.4.0
+database with empty project defaults, preserves rows, runs the same ``Store``
+initialization used by the product, and records the result.  It also verifies
+that an unknown schema is rejected before any stamp.
 """
 from __future__ import annotations
 
@@ -219,6 +220,7 @@ def _case(tmp: Path, name: str, ddl: str, *, pending: bool, remote_calls: int = 
         ),
         "legacy_pending_status": pending_row["status"] if pending_row else None,
         "legacy_pending_error": pending_row["error"] if pending_row else None,
+        "legacy_pending_preview_schema": pending_row["preview_schema"] if pending_row else None,
         "pending_columns": sorted(columns["pending_runs"]),
         "plan_columns": sorted(columns["plans"]),
         "remote_attempt_columns": sorted(columns["remote_attempts"]),
@@ -290,6 +292,45 @@ def _attempt_ledger_case(tmp: Path) -> dict:
     }
 
 
+def _bad_defaults_case(tmp: Path) -> dict:
+    """An early 0.4.0 database stamped at 0003 but with empty project columns."""
+    database = tmp / "0.4.0-bad-defaults.db"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.executescript(DDL_032)
+        conn.execute(
+            "ALTER TABLE pending_runs ADD COLUMN project_snapshot TEXT NOT NULL DEFAULT '{}'"
+        )
+        conn.execute(
+            "ALTER TABLE pending_runs ADD COLUMN project_digest TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            "ALTER TABLE pending_runs ADD COLUMN observe_step INTEGER NOT NULL DEFAULT 1"
+        )
+        conn.execute(
+            "ALTER TABLE pending_runs ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]'"
+        )
+        conn.execute(
+            "ALTER TABLE pending_runs ADD COLUMN remote_calls INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        conn.execute("INSERT INTO alembic_version (version_num) VALUES ('0003_remote_attempts')")
+        conn.commit()
+    sample = _insert_sample(database, pending=True)
+    store = Store(database)
+    pending = store.get_pending("legacy-pending")
+    return {
+        "case": "0.4.0 empty project defaults",
+        "from": "0003_remote_attempts",
+        "to": current_revision(database),
+        "project_preserved": store.get_project("legacy-project")["name"] == sample["project"]["name"],
+        "settings_preserved": store.get_settings().get("legacy_setting") == "kept",
+        "legacy_pending_status": pending["status"],
+        "legacy_pending_error": pending["error"],
+        "legacy_pending_preview_schema": pending["preview_schema"],
+        "empty_project_snapshot": pending["project_snapshot"] == {},
+    }
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_name:
@@ -297,13 +338,14 @@ def main() -> None:
         cases = [
             _case(tmp, "0.3.1", DDL_031, pending=True),
             _case(tmp, "0.3.2", DDL_032, pending=True),
+            _bad_defaults_case(tmp),
             _attempt_ledger_case(tmp),
             _unknown_schema(tmp),
         ]
     evidence = {
-        "head": "0003_remote_attempts",
+        "head": "0004_preview_trust",
         "cases": cases,
-        "all_known_upgraded": all(case.get("to") == "0003_remote_attempts" for case in cases if case["case"] != "unknown"),
+        "all_known_upgraded": all(case.get("to") == "0004_preview_trust" for case in cases if case["case"] != "unknown"),
         "unknown_rejected_without_stamp": bool(cases[-1].get("rejected") and not cases[-1].get("stamped")),
     }
     output = OUT / "migration-evidence.json"

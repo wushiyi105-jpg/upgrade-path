@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 from .. import security
 from ..migrations import upgrade_database
 
+PREVIEW_SCHEMA = 1
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -32,6 +34,63 @@ def plan_digest(plan: dict[str, Any]) -> str:
     """Stable digest of the exact plan JSON used for a preview."""
     canonical = json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def messages_digest(messages: list[dict[str, str]]) -> str:
+    """Digest of the exact messages that may be sent to the model."""
+    canonical = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def preview_trust_error(pending: dict[str, Any]) -> str:
+    """Return why a stored pending preview is not safe to send, or ``""``.
+
+    The check is deliberately stricter than the old ``if digest:`` branch:
+    empty project snapshots and rows written before ``preview_schema`` are not
+    recoverable by guessing, so they must be expired and previewed again.
+    """
+    try:
+        if int(pending.get("preview_schema") or 0) != PREVIEW_SCHEMA:
+            return "旧版待确认记录缺少可信预览版本，已安全失效；请重新预览"
+        project = pending.get("project_snapshot")
+        project_digest = str(pending.get("project_digest") or "")
+        if not isinstance(project, dict) or not project or not project_digest:
+            return "旧版待确认记录缺少可信项目快照/摘要，已安全失效；请重新预览"
+        if plan_digest(project) != project_digest:
+            return "旧版待确认记录的项目摘要不一致，已安全失效；请重新预览"
+        request = pending.get("request") or {}
+        messages = pending.get("messages") or []
+        if not isinstance(messages, list) or not messages:
+            return "旧版待确认记录缺少完整发送消息，已安全失效；请重新预览"
+        if request.get("content_digest") != messages_digest(messages):
+            return "旧版待确认记录缺少完整发送摘要，已安全失效；请重新预览"
+        if str(request.get("project_digest") or "") != project_digest:
+            return "旧版待确认记录缺少完整项目绑定，已安全失效；请重新预览"
+        plan = pending.get("plan_snapshot")
+        if not isinstance(plan, dict) or not plan:
+            return "旧版待确认记录缺少可信计划快照，已安全失效；请重新预览"
+        plan_digest_value = str(pending.get("plan_digest") or "")
+        if str(request.get("plan_digest") or "") != plan_digest_value:
+            return "旧版待确认记录缺少完整计划绑定，已安全失效；请重新预览"
+        if int(request.get("plan_version", -1)) != int(pending.get("plan_version", -2)):
+            return "旧版待确认记录的计划版本不一致，已安全失效；请重新预览"
+        is_observe = str(pending.get("capability") or "") == "observe"
+        if not is_observe and plan_digest(plan) != plan_digest_value:
+            return "旧版待确认记录的计划摘要不一致，已安全失效；请重新预览"
+        if is_observe:
+            step = int(pending.get("observe_step") or 0)
+            request_step = int(request.get("observe_step", 0) or 0)
+            max_steps = int(request.get("max_model_steps", 0) or 0)
+            if not 1 <= step <= 3 or request_step != step or max_steps < step:
+                return "旧版逐步观察记录缺少逐步授权，已安全失效；请重新预览"
+            if step == 1 and plan_digest(plan) != plan_digest_value:
+                return "旧版逐步观察记录的计划摘要不一致，已安全失效；请重新预览"
+            trace = pending.get("trace") or []
+            if step > 1 and not trace:
+                return "旧版逐步观察记录缺少已确认工具轨迹，已安全失效；请重新预览"
+    except (AttributeError, TypeError, ValueError):
+        return "旧版待确认记录无法核对，已安全失效；请重新预览"
+    return ""
 
 
 class PlanConflictError(ValueError):
@@ -409,6 +468,22 @@ class Store:
         expired = now.isoformat(timespec="seconds")
         stale = (now - timedelta(minutes=10)).isoformat(timespec="seconds")
         with self._db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM pending_runs WHERE status IN ('pending','running')"
+            ).fetchall()
+            for row in rows:
+                try:
+                    pending = self._pending(row)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    reason = "旧版待确认记录无法解析，已安全失效；请重新预览"
+                else:
+                    reason = preview_trust_error(pending)
+                if reason:
+                    conn.execute(
+                        "UPDATE pending_runs SET status='expired', error=?, finished_at=?"
+                        " WHERE id=? AND status IN ('pending','running')",
+                        (reason, expired, row["id"]),
+                    )
             conn.execute(
                 "UPDATE pending_runs SET status='expired', finished_at=? WHERE status='pending' AND expires_at<=?",
                 (expired, expired),
@@ -451,15 +526,45 @@ class Store:
                 plan_version = int(plan_row["version"])
             if not plan_digest_value:
                 plan_digest_value = plan_digest(plan_snapshot)
-        if project_snapshot is None:
-            project_snapshot = {}
+        if not plan_snapshot or plan_digest(plan_snapshot) != plan_digest_value:
+            raise ValueError("计划快照与摘要不一致")
+        if project_snapshot is None or not project_snapshot:
+            project_row = self.get_project(project_id)
+            if not project_row:
+                raise ValueError("项目不存在")
+            project_snapshot = project_row
+        computed_project_digest = plan_digest(project_snapshot)
+        if project_digest and project_digest != computed_project_digest:
+            raise ValueError("项目快照与摘要不一致")
+        project_digest = computed_project_digest
+
+        request_payload = dict(request_json)
+        content_digest = messages_digest(messages)
+        if request_payload.get("content_digest") not in (None, "", content_digest):
+            raise ValueError("发送消息与摘要不一致")
+        if request_payload.get("project_digest") not in (None, "", project_digest):
+            raise ValueError("项目快照与请求摘要不一致")
+        if request_payload.get("plan_digest") not in (None, "", plan_digest_value):
+            raise ValueError("计划快照与请求摘要不一致")
+        if request_payload.get("plan_version") not in (None, int(plan_version)):
+            raise ValueError("计划版本与请求摘要不一致")
+        request_payload["content_digest"] = content_digest
+        request_payload["project_digest"] = project_digest
+        request_payload["plan_digest"] = plan_digest_value
+        request_payload["plan_version"] = int(plan_version)
+        request_payload["observe_step"] = int(observe_step)
+        request_payload.setdefault(
+            "max_model_steps", 3 if capability == "observe" else 1
+        )
+        if int(request_payload["max_model_steps"]) < int(observe_step):
+            raise ValueError("逐步授权上限小于当前步骤")
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
             conn.execute(
-                "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,plan_version,plan_digest,plan_snapshot,project_snapshot,project_digest,observe_step,trace_json,remote_calls,provider,model,status,error,created_at,expires_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,plan_version,plan_digest,plan_snapshot,project_snapshot,project_digest,observe_step,preview_schema,trace_json,remote_calls,provider,model,status,error,created_at,expires_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     project_id,
@@ -468,13 +573,14 @@ class Store:
                     json.dumps(payload, ensure_ascii=False),
                     json.dumps(messages, ensure_ascii=False),
                     preview,
-                    json.dumps(request_json, ensure_ascii=False),
+                    json.dumps(request_payload, ensure_ascii=False),
                     int(plan_version),
                     plan_digest_value,
                     json.dumps(plan_snapshot, ensure_ascii=False),
                     json.dumps(project_snapshot, ensure_ascii=False),
                     project_digest,
                     int(observe_step),
+                    PREVIEW_SCHEMA,
                     "[]",
                     0,
                     provider,
@@ -516,10 +622,22 @@ class Store:
             if not row:
                 raise ValueError("发送确认不存在")
             if row["status"] != "pending":
+                if row["status"] == "expired" and row["error"]:
+                    raise ValueError(f"这次发送已失效：{row['error']}")
                 raise ValueError(f"这次发送已是 {row['status']} 状态，不能重复确认")
             if row["expires_at"] <= now:
                 conn.execute("UPDATE pending_runs SET status='expired', finished_at=? WHERE id=?", (now, run_id))
                 raise ValueError("发送确认已过期，请重新发起")
+            stored = self._pending(row)
+            trust_error = preview_trust_error(stored)
+            if trust_error:
+                conn.execute(
+                    "UPDATE pending_runs SET status='expired', error=?, finished_at=?"
+                    " WHERE id=? AND status='pending'",
+                    (trust_error, now, run_id),
+                )
+                conn.commit()
+                raise ValueError(trust_error)
             settings_rows = conn.execute("SELECT key,value FROM settings").fetchall()
             settings: dict[str, Any] = {}
             for setting in settings_rows:
@@ -557,17 +675,18 @@ class Store:
                 refuse(
                     "计划已更新，旧预览未发送；请重新预览，系统已保留当前计划"
                 )
-            expected_project_digest = str(request.get("project_digest", ""))
-            if expected_project_digest:
-                project_row = conn.execute(
-                    "SELECT * FROM projects WHERE id=?", (project_id,)
-                ).fetchone()
-                if not project_row:
-                    refuse("项目已不存在，未发送")
-                if plan_digest(self._project(project_row)) != expected_project_digest:
-                    refuse(
-                        "项目已更新，旧预览未发送；请重新预览，系统已保留当前项目"
-                    )
+            expected_project_digest = str(row["project_digest"] or "")
+            if not expected_project_digest:
+                refuse("项目摘要缺失，未发送；请重新预览，系统已保留当前项目")
+            project_row = conn.execute(
+                "SELECT * FROM projects WHERE id=?", (project_id,)
+            ).fetchone()
+            if not project_row:
+                refuse("项目已不存在，未发送")
+            if plan_digest(self._project(project_row)) != expected_project_digest:
+                refuse(
+                    "项目已更新，旧预览未发送；请重新预览，系统已保留当前项目"
+                )
             daily_limit = int(settings.get("daily_run_limit", 20))
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
@@ -613,17 +732,33 @@ class Store:
         """
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT request_json FROM pending_runs"
+                " WHERE id=? AND project_id=? AND status='running' AND claim_token=?",
+                (run_id, project_id, claim_token),
+            ).fetchone()
+            if not row:
+                return False
+            merged = json.loads(row["request_json"])
+            merged.update(request_json)
+            merged["observe_step"] = int(step)
+            merged["content_digest"] = messages_digest(messages)
+            if not merged.get("project_digest") or not merged.get("plan_digest"):
+                return False
+            if int(merged.get("max_model_steps", 0) or 0) < int(step):
+                return False
             cursor = conn.execute(
                 "UPDATE pending_runs SET status='pending', messages=?, preview=?, request_json=?,"
-                " plan_snapshot=?, observe_step=?, trace_json=?, claim_token='',"
+                " plan_snapshot=?, observe_step=?, preview_schema=?, trace_json=?, claim_token='',"
                 " started_at=NULL, finished_at=NULL, expires_at=?"
                 " WHERE id=? AND project_id=? AND status='running' AND claim_token=?",
                 (
                     json.dumps(messages, ensure_ascii=False),
                     preview,
-                    json.dumps(request_json, ensure_ascii=False),
+                    json.dumps(merged, ensure_ascii=False),
                     json.dumps(plan_snapshot, ensure_ascii=False),
                     int(step),
+                    PREVIEW_SCHEMA,
                     json.dumps(trace, ensure_ascii=False),
                     _later(10),
                     run_id,
@@ -872,6 +1007,7 @@ class Store:
             "project_snapshot": json.loads(row["project_snapshot"]),
             "project_digest": row["project_digest"],
             "observe_step": int(row["observe_step"]),
+            "preview_schema": int(row["preview_schema"]),
             "trace": json.loads(row["trace_json"]),
             "remote_calls": int(row["remote_calls"]),
             "provider": row["provider"],

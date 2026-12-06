@@ -218,6 +218,22 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(self.store.cancel_pending(pending["id"], project["id"]))
         self.assertEqual(self.store.remote_attempts_today(), 1)
 
+    def test_claim_expires_untrusted_preview_before_spending_attempt(self):
+        project, plan, settings = self._byok_setup(daily_limit=1)
+        pending = self._pending(project, plan, settings)
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET preview_schema=0, project_snapshot='{}',"
+                " project_digest='' WHERE id=?",
+                (pending["id"],),
+            )
+        expired = self.store.get_pending(pending["id"])
+        self.assertEqual(expired["status"], "expired")
+        self.assertIn("可信", expired["error"])
+        with self.assertRaisesRegex(ValueError, "已失效"):
+            self.store.claim_pending(pending["id"], project["id"])
+        self.assertEqual(self.store.remote_attempts_today(), 0)
+
     def test_failed_and_cancelled_attempts_are_never_removed(self):
         project, plan, settings = self._byok_setup(daily_limit=2)
         first = self._pending(project, plan, settings, messages=[{"role": "user", "content": "one"}])
@@ -231,7 +247,7 @@ class StoreTest(unittest.TestCase):
                 project["id"],
                 claimed["claim_token"],
                 plan_snapshot=plan["data"],
-                trace=[],
+                trace=[{"step": 1, "tool": "read_validation_output", "observation": {"status": "pass"}}],
                 step=2,
                 messages=[{"role": "user", "content": "next"}],
                 preview="[user]\nnext",

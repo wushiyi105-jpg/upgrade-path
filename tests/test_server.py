@@ -330,6 +330,64 @@ class ServerTest(unittest.TestCase):
         self.assertIn("BYOK 模型", page)
         self.assertIn("模型判断", page)
 
+    def test_untrusted_pending_is_expired_before_any_request_and_repreview_works(self):
+        self.assertEqual(self._configure_byok(daily=2)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+
+        # Simulate a migrated row with an empty project snapshot.  The confirm
+        # path must expire it without spending a remote attempt.
+        with sqlite3.connect(server.STORE.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET project_snapshot='{}', project_digest='' WHERE id=?",
+                (pending_id,),
+            )
+        status, page, _ = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 400)
+        self.assertIn("可信项目快照", page)
+        self.assertEqual(ModelHandler.calls, [])
+        self.assertEqual(server.STORE.remote_attempts_today(), 0)
+        self.assertEqual(server.STORE.get_pending(pending_id)["status"], "expired")
+
+        # A fresh preview creates a trusted row and can be confirmed exactly once.
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        new_pending_id = location.split("?pending=")[1]
+        self.assertEqual(server.STORE.get_pending(new_pending_id)["preview_schema"], 1)
+        status, _, _ = self.request(
+            "POST", f"{project_path}/runs/{new_pending_id}/confirm"
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(len(ModelHandler.calls), 1)
+
+    def test_untrusted_observe_step_is_expired_before_any_request(self):
+        self.assertEqual(self._configure_byok(daily=2)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        with sqlite3.connect(server.STORE.path) as conn:
+            raw = conn.execute(
+                "SELECT request_json FROM pending_runs WHERE id=?", (pending_id,)
+            ).fetchone()[0]
+            request = json.loads(raw)
+            request.pop("observe_step", None)
+            request.pop("max_model_steps", None)
+            conn.execute(
+                "UPDATE pending_runs SET request_json=? WHERE id=?",
+                (json.dumps(request, ensure_ascii=False), pending_id),
+            )
+        status, page, _ = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 400)
+        self.assertIn("逐步观察", page)
+        self.assertEqual(ModelHandler.calls, [])
+        self.assertEqual(server.STORE.remote_attempts_today(), 0)
+        self.assertEqual(server.STORE.get_pending(pending_id)["status"], "expired")
+
     def test_cancel_and_key_change_bind_preview(self):
         self.assertEqual(self._configure_byok(daily=4)[0], 303)
         project_path = self._create_project()

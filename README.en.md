@@ -2,7 +2,7 @@
 
 A dependency and API migration desk: turn version changes into risk decisions, a six-phase task board, migration commands, and reviewable verification records.
 
-Version `0.4.1` is a runnable product slice, **not a formal commercial acceptance**.
+Version `0.4.2` is a runnable product slice, **not a formal commercial acceptance**.
 
 ## What it does
 
@@ -26,7 +26,7 @@ Version `0.4.1` is a runnable product slice, **not a formal commercial acceptanc
 
 All four capabilities run locally by default: judge, explain, generate, and tool observation. In BYOK mode, a user-supplied OpenAI-compatible endpoint is called only after reviewing and confirming the exact send scope. The preview is complete and untruncated and is bound to a project snapshot, plan version, content digest, endpoint, model, key fingerprint, settings generation, timeout, and output ceiling. Tool observation may use at most three steps, but **each step is previewed and confirmed separately**; the first step sends the exact saved messages, and a later step is sent only after its actual tool observation has been shown and confirmed. A pending send can be cancelled; an in-flight upstream request cannot be force-stopped. Failures can fall back to the local deterministic path.
 
-The runtime is split into `app/ports` protocols and `app/adapters` implementations. Alembic migrations live in `migrations/`. Pre-Alembic 0.3.1 and 0.3.2 databases are classified by table/column signature, then upgraded in order through `0001_initial` → `0002_stepwise_pending` → `0003_remote_attempts`; 0.3.1 receives its missing plan-version and pending-snapshot columns, old in-flight confirmations are explicitly expired, and an unknown schema is rejected without writing a version table.
+The runtime is split into `app/ports` protocols and `app/adapters` implementations. Alembic migrations live in `migrations/`. Pre-Alembic 0.3.1 and 0.3.2 databases are classified by table/column signature, then upgraded in order through `0001_initial` → `0002_stepwise_pending` → `0003_remote_attempts` → `0004_preview_trust`; 0.3.1 receives its missing plan-version and pending-snapshot columns, while old 0.3.2/early-0.4.0 pending or running rows without a trusted project snapshot, send digest, or per-step authorization are retained but marked expired and must be previewed again. An unknown schema is rejected without writing a version table.
 
 The daily budget is an append-only `remote_attempts` ledger keyed to the actual UTC attempt time. The attempt row is inserted in the same transaction that authorizes the request, so pending, cancelled, failed, and expired sends still count. Multi-step previews therefore cannot hide an already-issued request, and legacy `remote_calls` values are backfilled conservatively.
 

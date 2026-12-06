@@ -223,6 +223,7 @@ def pending_block(project: dict, pending: dict) -> str:
     }.get(status, status)
     plan_version = request.get("plan_version", pending.get("plan_version", "—"))
     plan_sha = request.get("plan_digest", pending.get("plan_digest", "—"))
+    project_sha = request.get("project_digest", pending.get("project_digest", "—"))
     trace = pending.get("trace", [])
     trace_rows = "".join(
         f'<li><b>第 {esc(entry.get("step", ""))} 步 · {esc(entry.get("tool", ""))}</b>'
@@ -265,7 +266,7 @@ def pending_block(project: dict, pending: dict) -> str:
             step_note += '<p class="muted">下面显示的是第 ' + esc(step) + ' 步实际请求，包含上一步已登记只读工具的真实返回。</p>'
     return f'''<div class="card"><h2>模型发送确认</h2>
 <p>{_badge(status_label, tone)} 能力：{esc(pending["capability"])} · 端点：<code>{esc(request.get("endpoint", ""))}</code> · 模型：<b>{esc(pending.get("model", ""))}</b></p>
-<p class="muted">计划 v{esc(plan_version)} · 计划 SHA-256 <code>{esc(plan_sha)}</code>{f' · 最多 {esc(max_steps)} 步，每步单独确认' if is_observe else ''}；计划在预览后变化时旧结果会被拒绝，当前计划保留。</p>
+<p class="muted">计划 v{esc(plan_version)} · 计划 SHA-256 <code>{esc(plan_sha)}</code> · 项目 SHA-256 <code>{esc(project_sha)}</code>{f' · 最多 {esc(max_steps)} 步，每步单独确认' if is_observe else ''}；计划或项目在预览后变化时旧结果会被拒绝，当前计划保留。</p>
 {step_note}{trace_html}
 <p class="muted">预计输入 {esc(request.get("estimated_input_tokens", 0))} tokens · 输出上限 {esc(request.get("max_output_tokens", 0))} tokens · 超时 {esc(request.get("timeout_seconds", 0))} 秒 · 配置代 {esc(request.get("config_generation", "—"))} · 只发送下方预览，不发送 API Key 给页面。</p>
 {error}
