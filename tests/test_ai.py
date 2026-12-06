@@ -12,7 +12,7 @@ class FakeResult:
         self.latency_ms = 2
 
 
-class ModelLoopTest(unittest.TestCase):
+class ModelStepTest(unittest.TestCase):
     def setUp(self):
         self.project = domain.validate_project(
             {
@@ -38,19 +38,27 @@ class ModelLoopTest(unittest.TestCase):
             action = {"tool": "finish", "arguments": {}}
         return FakeResult(json.dumps(action, ensure_ascii=False))
 
+    def _run_steps(self, output):
+        plan = self.plan
+        trace = []
+        step = 1
+        while True:
+            plan, result, _, trace, finished = ai.observe_model_step(
+                self.project, plan, output, trace, step, self._complete
+            )
+            if finished:
+                return plan, result, trace
+            step += 1
+
     def test_two_observations_drive_different_tools(self):
-        _, pass_result, _ = ai.observe_model_loop(
-            self.project, self.plan, "PASS contract\nPASS rollback", self._complete
-        )
-        _, fail_result, _ = ai.observe_model_loop(
-            self.project, self.plan, "PASS contract\nFAIL serializer", self._complete
-        )
+        _, pass_result, pass_trace = self._run_steps("PASS contract\nPASS rollback")
+        _, fail_result, fail_trace = self._run_steps("PASS contract\nFAIL serializer")
         self.assertEqual(
-            [step["tool"] for step in pass_result["trace"]],
+            [step["tool"] for step in pass_trace],
             ["read_validation_output", "read_plan", "finish"],
         )
         self.assertEqual(
-            [step["tool"] for step in fail_result["trace"]],
+            [step["tool"] for step in fail_trace],
             ["read_validation_output", "read_dependencies", "finish"],
         )
         self.assertTrue(pass_result["model_driven"])
@@ -61,38 +69,46 @@ class ModelLoopTest(unittest.TestCase):
             return FakeResult(json.dumps({"tool": "run_shell", "arguments": {}}))
 
         with self.assertRaisesRegex(ai.ModelPlanError, "未登记工具"):
-            ai.observe_model_loop(self.project, self.plan, "PASS x", illegal)
+            ai.observe_model_step(self.project, self.plan, "PASS x", [], 1, illegal)
 
         def early_finish(messages):
             return FakeResult(json.dumps({"tool": "finish", "arguments": {}}))
 
         with self.assertRaisesRegex(ai.ModelPlanError, "finish 前"):
-            ai.observe_model_loop(self.project, self.plan, "PASS x", early_finish)
+            ai.observe_model_step(self.project, self.plan, "PASS x", [], 1, early_finish)
 
     def test_model_cannot_rewrite_the_observed_output(self):
         def rewrite(messages):
-            if '"step": 1, "max_steps": 3' in "\n".join(message["content"] for message in messages):
-                return FakeResult(
-                    json.dumps(
-                        {
-                            "tool": "read_validation_output",
-                            "arguments": {"output": "PASS fake"},
-                        }
-                    )
-                )
-            return FakeResult(json.dumps({"tool": "finish", "arguments": {}}))
-
-        with self.assertRaisesRegex(ai.ModelPlanError, "改写"):
-            ai.observe_model_loop(self.project, self.plan, "FAIL real", rewrite)
-
-    def test_step_budget_stops_without_writing(self):
-        def loop(messages):
             return FakeResult(
-                json.dumps({"tool": "read_plan", "arguments": {}}),
+                json.dumps(
+                    {
+                        "tool": "read_validation_output",
+                        "arguments": {"output": "PASS fake"},
+                    }
+                )
             )
 
-        with self.assertRaisesRegex(ai.ModelPlanError, "超过 3 步"):
-            ai.observe_model_loop(self.project, self.plan, "PASS x", loop)
+        with self.assertRaisesRegex(ai.ModelPlanError, "改写"):
+            ai.observe_model_step(self.project, self.plan, "FAIL real", [], 1, rewrite)
+
+    def test_step_budget_stops_without_a_fourth_request(self):
+        def loop(messages):
+            return FakeResult(json.dumps({"tool": "read_plan", "arguments": {}}))
+
+        plan = self.plan
+        trace = []
+        for step in (1, 2):
+            plan, result, _, trace, finished = ai.observe_model_step(
+                self.project, plan, "PASS x", trace, step, loop
+            )
+            self.assertIsNone(result)
+            self.assertFalse(finished)
+        plan, result, _, trace, finished = ai.observe_model_step(
+            self.project, plan, "PASS x", trace, 3, loop
+        )
+        self.assertTrue(finished)
+        self.assertEqual(result["termination"], "step_budget")
+        self.assertEqual(len(trace), 3)
 
 
 class PreviewBoundaryTest(unittest.TestCase):

@@ -4,17 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "upgrade-path"
-version = "0.3.2"
+version = "0.4.0"
 description = "依赖与 API 升级工作台：风险判断、迁移任务板、工具观察与 BYOK 确认发送"
 requires-python = ">=3.10"
-dependencies = ["cryptography>=42"]
+dependencies = [
+    "alembic>=1.13,<2",
+    "cryptography>=42",
+]
 authors = [{name = "罗之之"}]
 
 [project.scripts]
 upgrade-path = "app.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "migrations*"]
 
 [tool.uv]
 index-url = "https://pypi.org/simple"

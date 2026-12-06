@@ -6,4 +6,6 @@ data/
 *.byok.key
 
 *.egg-info/
+build/
+dist/
 artifacts/

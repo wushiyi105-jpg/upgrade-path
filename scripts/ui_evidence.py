@@ -123,6 +123,16 @@ def post(port: int, path: str, data: dict[str, str]) -> str:
     return location
 
 
+def get(port: int, path: str) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", path)
+    response = conn.getresponse()
+    body = response.read()
+    status = response.status
+    conn.close()
+    return status, body
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     digest.update(path.read_bytes())
@@ -224,31 +234,15 @@ def main() -> None:
     long_output = "PASS contract\n" + ("x" * 3000) + "\n" + tail
     third = post(port, f"{project_path}/observe", {"output": long_output})
     long_pending = parse_qs(urlparse(third).query)["pending"][0]
-    trace_location = post(port, f"{project_path}/runs/{long_pending}/confirm", {})
 
     base = f"http://127.0.0.1:{port}"
-    shots: list[tuple[str, str, int, int]] = [
-        ("01-dashboard-1280.png", "/", 1280, 900),
-        ("02-project-1280.png", project_path, 1280, 1000),
-        ("03-settings-byok-1280.png", "/settings", 1280, 1100),
-        ("04-send-confirmation-1280.png", f"{project_path}?pending={second_pending}", 1280, 1000),
-        ("05-project-768.png", project_path, 768, 1100),
-        ("06-project-390.png", project_path, 390, 900),
-        ("07-project-360.png", project_path, 360, 900),
-        ("08-send-confirmation-390.png", f"{project_path}?pending={second_pending}", 390, 900),
-        ("09-observe-trace-1280.png", trace_location, 1280, 1000),
-    ]
     manifest = {"base": "synthetic", "browser_engines": ["chromium"], "screenshots": []}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = browser.new_page()
         page.set_viewport_size({"width": 1280, "height": 1000})
-        page.goto(f"{base}{project_path}?pending={long_pending}", wait_until="networkidle")
-        if tail not in page.content():
-            raise RuntimeError("long preview is missing its tail before confirmation")
-        if "查看完整发送内容" not in page.locator("body").inner_text():
-            raise RuntimeError("full preview details block missing")
-        for name, path, width, height in shots:
+
+        def capture(name: str, path: str, width: int, height: int) -> None:
             page.set_viewport_size({"width": width, "height": height})
             page.goto(base + path, wait_until="networkidle")
             text = page.locator("body").inner_text()
@@ -258,6 +252,12 @@ def main() -> None:
                 raise RuntimeError(f"{name}: send confirmation missing")
             if "09" in name and "查看工具轨迹" not in text:
                 raise RuntimeError(f"{name}: observation trace missing")
+            if "10" in name and "当前第 1/3 步" not in text:
+                raise RuntimeError(f"{name}: step-1 confirmation missing")
+            if "11" in name and "当前第 2/3 步" not in text:
+                raise RuntimeError(f"{name}: step-2 confirmation missing")
+            if "12" in name and "当前第 3/3 步" not in text:
+                raise RuntimeError(f"{name}: step-3 confirmation missing")
             target = OUT / name
             page.screenshot(path=str(target), full_page=True)
             pixel_width, pixel_height = png_size(target)
@@ -283,7 +283,62 @@ def main() -> None:
                     "sha256": sha256(target),
                 }
             )
+
+        step1_path = f"{project_path}?pending={long_pending}"
+        page.goto(base + step1_path, wait_until="networkidle")
+        if tail not in page.content():
+            raise RuntimeError("long preview is missing its tail before confirmation")
+        if "查看当前步骤完整发送内容" not in page.locator("body").inner_text():
+            raise RuntimeError("current-step preview details block missing")
+        capture("10-observe-step1-1280.png", step1_path, 1280, 1000)
+
+        step2_location = post(port, f"{project_path}/runs/{long_pending}/confirm", {})
+        page.goto(base + step2_location, wait_until="networkidle")
+        if "?pending=" not in step2_location or "当前第 2/3 步" not in page.locator("body").inner_text():
+            raise RuntimeError("observe step 1 did not produce a confirmed step-2 preview")
+        capture("11-observe-step2-1280.png", step2_location, 1280, 1000)
+
+        step3_location = post(port, f"{project_path}/runs/{long_pending}/confirm", {})
+        if "?pending=" not in step3_location:
+            raise RuntimeError("observe step 2 did not return a step-3 confirmation")
+        capture("12-observe-step3-390.png", step3_location, 390, 900)
+
+        trace_location = post(port, f"{project_path}/runs/{long_pending}/confirm", {})
+        if "?run=" not in trace_location:
+            raise RuntimeError("observe step 3 did not finish the run")
+
+        shots: list[tuple[str, str, int, int]] = [
+            ("01-dashboard-1280.png", "/", 1280, 900),
+            ("02-project-1280.png", project_path, 1280, 1000),
+            ("03-settings-byok-1280.png", "/settings", 1280, 1100),
+            ("04-send-confirmation-1280.png", f"{project_path}?pending={second_pending}", 1280, 1000),
+            ("05-project-768.png", project_path, 768, 1100),
+            ("06-project-390.png", project_path, 390, 900),
+            ("07-project-360.png", project_path, 360, 900),
+            ("08-send-confirmation-390.png", f"{project_path}?pending={second_pending}", 390, 900),
+            ("09-observe-trace-1280.png", trace_location, 1280, 1000),
+        ]
+        for name, path, width, height in shots:
+            capture(name, path, width, height)
         browser.close()
+
+    export_status, export_bytes = get(port, f"{project_path}/export")
+    if export_status != 200:
+        raise RuntimeError(f"export returned {export_status}")
+    export_payload = json.loads(export_bytes.decode("utf-8"))
+    if "sk-" in export_bytes.decode("utf-8", "replace"):
+        raise RuntimeError("export leaked an API-key-like value")
+    export_path = OUT / "export.json"
+    export_path.write_bytes(export_bytes)
+    manifest["export"] = {
+        "status": export_status,
+        "version": export_payload.get("version"),
+        "has_project": bool(export_payload.get("project")),
+        "has_plan": bool(export_payload.get("plan")),
+        "ai_runs": len(export_payload.get("ai_runs", [])),
+        "bytes": len(export_bytes),
+        "sha256": sha256(export_path),
+    }
 
     manifest["commit"] = os.environ.get("GITHUB_SHA", "local")
     manifest["project_id"] = project_id

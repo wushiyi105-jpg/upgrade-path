@@ -9,16 +9,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import ai, domain, model, tools
+from . import ai, domain, tools
+from .adapters.openai_http import ModelError, OpenAICompatibleClient, endpoint
 from .store import Store, plan_digest
 
 STORE: Store | None = None
+MODEL_CLIENT = OpenAICompatibleClient()
 
 
 def _byok_binding(settings: dict, messages: list[dict[str, str]], api_key: str) -> dict:
     """Freeze every value that affects the actual request, not just its label."""
     return {
-        "endpoint": model.endpoint(str(settings["base_url"])),
+        "endpoint": endpoint(str(settings["base_url"])),
         "model": str(settings["model_name"]),
         "max_output_tokens": int(settings["max_output_tokens"]),
         "timeout_seconds": int(settings["timeout_seconds"]),
@@ -44,11 +46,14 @@ def _create_byok_pending(
     preview = ai.preview_messages(messages)
     request_json = _byok_binding(settings, messages, api_key)
     snapshot = plan_row["data"]
+    project_snapshot = json.loads(json.dumps(project, ensure_ascii=False))
     request_json.update(
         {
             "plan_id": plan_row["id"],
             "plan_version": int(plan_row["version"]),
             "plan_digest": plan_digest(snapshot),
+            "project_digest": plan_digest(project_snapshot),
+            "observe_step": 1,
             "max_model_steps": ai.MAX_MODEL_STEPS if capability == "observe" else 1,
         }
     )
@@ -66,6 +71,9 @@ def _create_byok_pending(
         plan_snapshot=snapshot,
         plan_version=int(plan_row["version"]),
         plan_digest_value=str(request_json["plan_digest"]),
+        project_snapshot=project_snapshot,
+        project_digest=str(request_json["project_digest"]),
+        observe_step=1,
     )
 
 
@@ -141,7 +149,7 @@ pre{{white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;background
 <div class="brand"><div class="mark">UP</div><div><b>{esc(domain.TITLE)}</b><small>dependency migration desk</small></div></div>
 {links}<div class="side-note">本地工作台 · SQLite<br>默认本地模拟；BYOK 需保存后确认发送<br>不做生产环境自动执行</div>
 </aside><main class="main"><div class="top"><div><h1>{esc(title)}</h1><p class="tag">{esc(domain.TAGLINE)}</p></div><a class="button ghost" href="/projects/new">+ 新建升级</a></div>{body}
-<div class="footer">Upgrade Path 0.3.2 · 原创项目 · 作者 罗之之 · GitHub @wushiyi105-jpg · 15071889700 · 真实模型仅按 BYOK 确认发送，不声称正式验收</div></main></div></body></html>'''
+<div class="footer">Upgrade Path {esc(domain.VERSION)} · 原创项目 · 作者 罗之之 · GitHub @wushiyi105-jpg · 15071889700 · 真实模型仅按 BYOK 确认发送，不声称正式验收</div></main></div></body></html>'''
 
 
 def dashboard_page() -> str:
@@ -201,26 +209,45 @@ def new_project_page(error: str = "") -> str:
 def pending_block(project: dict, pending: dict) -> str:
     status = pending["status"]
     tone = {"pending": "amber", "running": "blue", "failed": "red", "completed": "green", "cancelled": "slate", "expired": "slate"}.get(status, "slate")
+    is_observe = pending["capability"] == "observe"
+    request = pending.get("request", {})
+    step = int(request.get("observe_step", pending.get("observe_step", 1)) or 1)
+    max_steps = int(request.get("max_model_steps", 1) or 1)
     status_label = {
-        "pending": "待确认发送",
-        "running": "正在调用",
+        "pending": f"待确认第 {step} 步" if is_observe else "待确认发送",
+        "running": f"正在调用第 {step} 步" if is_observe else "正在调用",
         "failed": "调用失败",
         "completed": "已完成",
         "cancelled": "已取消",
         "expired": "确认已过期",
     }.get(status, status)
-    request = pending.get("request", {})
     plan_version = request.get("plan_version", pending.get("plan_version", "—"))
     plan_sha = request.get("plan_digest", pending.get("plan_digest", "—"))
-    max_steps = request.get("max_model_steps", 1)
+    trace = pending.get("trace", [])
+    trace_rows = "".join(
+        f'<li><b>第 {esc(entry.get("step", ""))} 步 · {esc(entry.get("tool", ""))}</b>'
+        f'<br>{esc(entry.get("observation", {}).get("summary", entry.get("observation", {}).get("status", "")))}'
+        f'{(" · 决策：" + esc(entry.get("decision", ""))) if entry.get("decision") else ""}</li>'
+        for entry in trace
+    )
+    trace_html = (
+        f'<details><summary>查看已确认并执行的工具轨迹（{len(trace)} 步）</summary><ol>{trace_rows}</ol></details>'
+        if trace_rows
+        else ""
+    )
     error = f'<div class="error">{esc(pending["error"])}</div>' if pending.get("error") else ""
     actions = ""
     if status == "pending":
+        confirm_label = (
+            f"确认发送第 {step} 步到 {pending.get('model', '模型')}"
+            if is_observe
+            else f"确认发送到 {pending.get('model', '模型')}"
+        )
         actions = (
             f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/confirm" style="display:inline">'
-            f'<button type="submit">确认发送到 {esc(pending.get("model", "模型"))}</button></form>'
+            f'<button type="submit">{esc(confirm_label)}</button></form>'
             f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/cancel" style="display:inline;margin-left:8px">'
-            '<button class="ghost" type="submit">取消，不发送</button></form>'
+            '<button class="ghost" type="submit">取消，不发送后续步骤</button></form>'
         )
     elif status in {"failed", "expired"}:
         actions = (
@@ -228,14 +255,22 @@ def pending_block(project: dict, pending: dict) -> str:
             '<button type="submit">改用本地确定性能力</button></form>'
             '<span class="muted" style="margin-left:10px">不会重试远端，不会重复计费</span>'
         )
+    step_note = ""
+    if is_observe:
+        step_note = (
+            f'<p class="muted">逐步发送：当前第 {esc(step)}/{esc(max_steps)} 步。首次预览只授权第 1 步；'
+            '工具返回后，系统会用实际 observation 构造下一步消息，必须再次确认才会发送，绝不自动续发。</p>'
+        )
+        if status == "pending" and step > 1:
+            step_note += '<p class="muted">下面显示的是第 ' + esc(step) + ' 步实际请求，包含上一步已登记只读工具的真实返回。</p>'
     return f'''<div class="card"><h2>模型发送确认</h2>
 <p>{_badge(status_label, tone)} 能力：{esc(pending["capability"])} · 端点：<code>{esc(request.get("endpoint", ""))}</code> · 模型：<b>{esc(pending.get("model", ""))}</b></p>
-<p class="muted">计划 v{esc(plan_version)} · 计划 SHA-256 <code>{esc(plan_sha)}</code> · 最多 {esc(max_steps)} 次模型步骤；计划在预览后变化时旧结果会被拒绝，当前计划保留。</p>
-{'<p class="muted">工具观察的后续步骤只追加下方预览范围内的原始输出和已登记只读工具的实际返回，不引入新的用户资料。</p>' if pending["capability"] == "observe" else ''}
+<p class="muted">计划 v{esc(plan_version)} · 计划 SHA-256 <code>{esc(plan_sha)}</code>{f' · 最多 {esc(max_steps)} 步，每步单独确认' if is_observe else ''}；计划在预览后变化时旧结果会被拒绝，当前计划保留。</p>
+{step_note}{trace_html}
 <p class="muted">预计输入 {esc(request.get("estimated_input_tokens", 0))} tokens · 输出上限 {esc(request.get("max_output_tokens", 0))} tokens · 超时 {esc(request.get("timeout_seconds", 0))} 秒 · 配置代 {esc(request.get("config_generation", "—"))} · 只发送下方预览，不发送 API Key 给页面。</p>
 {error}
-<details><summary>查看完整发送内容（{len(pending["preview"])} 字符，SHA-256 {esc(request.get("content_digest", "—"))}）</summary><pre>{esc(pending["preview"])}</pre></details>
-<p class="muted">预览与实际发送使用同一份不可变消息；确认时重新核对内容摘要，不一致则拒绝发送。</p>
+<details><summary>查看当前步骤完整发送内容（{len(pending["preview"])} 字符，SHA-256 {esc(request.get("content_digest", "—"))}）</summary><pre>{esc(pending["preview"])}</pre></details>
+<p class="muted">预览、确认和实际发送使用同一份持久化消息；每次确认都会重新核对内容摘要、项目快照和计划版本，任一变化即拒绝发送。</p>
 <div class="actions">{actions}</div></div>'''
 
 
@@ -436,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/help":
             return self._send(200, help_page())
         if path == "/api/health":
-            return self._json(200, {"ok": True, "product": domain.TITLE, "version": "0.3.2"})
+            return self._json(200, {"ok": True, "product": domain.TITLE, "version": domain.VERSION})
         match = re.fullmatch(r"/projects/([a-f0-9]+)", path)
         if match:
             project = STORE.get_project(match.group(1))
@@ -476,7 +511,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, error_page("项目不存在", 404))
             payload = {
                 "product": domain.TITLE,
-                "version": "0.3.2",
+                "version": domain.VERSION,
                 "project": project,
                 "plan": STORE.latest_plan(project["id"]),
                 "ai_runs": STORE.list_ai_runs(project["id"], 50),
@@ -500,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
                 if settings.get("provider_mode") != "byok":
                     raise ValueError("当前不是 BYOK 模式，请先保存 BYOK 配置")
                 try:
-                    result = model.complete(
+                    result = MODEL_CLIENT.complete(
                         base_url=str(settings["base_url"]),
                         api_key=STORE.get_api_key(),
                         model=str(settings["model_name"]),
@@ -511,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                         max_tokens=16,
                         timeout=float(settings["timeout_seconds"]),
                     )
-                except (ValueError, model.ModelError) as exc:
+                except (ValueError, ModelError) as exc:
                     return self._redirect(f"/settings?test_error={quote(str(exc)[:500])}")
                 return self._redirect(f"/settings?test=ok&ms={result.latency_ms}")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/plan", path)
@@ -608,10 +643,11 @@ class Handler(BaseHTTPRequestHandler):
                     if ai.messages_digest(claimed["messages"]) != claimed["request"].get("content_digest"):
                         raise ValueError("发送内容摘要不一致，未发送")
                     request = claimed["request"]
+                    trace: list[dict[str, Any]] | None = None
                     if claimed["capability"] == "observe":
 
                         def complete_step(messages: list[dict[str, str]]):
-                            return model.complete(
+                            return MODEL_CLIENT.complete(
                                 base_url=str(request["endpoint"]),
                                 api_key=api_key,
                                 model=str(request["model"]),
@@ -620,17 +656,52 @@ class Handler(BaseHTTPRequestHandler):
                                 timeout=float(request["timeout_seconds"]),
                             )
 
-                        plan_update, output, usage = ai.observe_model_loop(
-                            project,
+                        step = int(claimed["observe_step"])
+                        plan_update, output, usage, trace, finished = ai.observe_model_step(
+                            claimed["project_snapshot"],
                             claimed["plan_snapshot"],
-                            claimed["payload"].get("output", ""),
+                            str(claimed["payload"].get("output", "")),
+                            claimed["trace"],
+                            step,
                             complete_step,
+                            messages=claimed["messages"],
                         )
                         latency_ms = usage["latency_ms"]
                         input_tokens = usage["input_tokens"]
                         output_tokens = usage["output_tokens"]
+                        if not finished:
+                            next_step = step + 1
+                            next_messages = ai.build_observe_step_messages(
+                                claimed["project_snapshot"],
+                                plan_update,
+                                str(claimed["payload"].get("output", "")),
+                                trace,
+                                next_step,
+                            )
+                            next_preview = ai.preview_messages(next_messages)
+                            next_request = dict(request)
+                            next_request["observe_step"] = next_step
+                            next_request["content_digest"] = ai.messages_digest(next_messages)
+                            next_request["estimated_input_tokens"] = max(
+                                1,
+                                sum(len(message["content"]) for message in next_messages) // 4,
+                            )
+                            advanced = STORE.advance_observe_pending(
+                                run_id,
+                                project_id,
+                                claimed["claim_token"],
+                                plan_snapshot=plan_update,
+                                trace=trace,
+                                step=next_step,
+                                messages=next_messages,
+                                preview=next_preview,
+                                request_json=next_request,
+                            )
+                            if not advanced:
+                                raise ValueError("发送确认状态已变化，下一步预览未保存")
+                            return self._redirect(f"/projects/{project_id}?pending={run_id}")
                     else:
-                        result = model.complete(
+                        result = MODEL_CLIENT.complete(
                             base_url=str(request["endpoint"]),
                             api_key=api_key,
                             model=str(request["model"]),
@@ -646,6 +717,12 @@ class Handler(BaseHTTPRequestHandler):
                     output["provider"] = "byok"
                     output["model"] = request["model"]
                     output["latency_ms"] = latency_ms
+                    if output.get("termination") == "step_budget":
+                        # A third step that did not choose finish is a bounded
+                        # stop, not an accepted observation result.  Keep its
+                        # real trace in the run output but do not advance the
+                        # plan on the user's behalf.
+                        plan_update = None
                     finalized = STORE.finalize_pending(
                         run_id,
                         project_id,
@@ -660,14 +737,15 @@ class Handler(BaseHTTPRequestHandler):
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                         plan_update=plan_update,
+                        trace=trace,
                     )
                     if not finalized:
                         return self._redirect(f"/projects/{project_id}?run={run_id}")
-                except (ValueError, model.ModelError) as exc:
+                except (ValueError, ModelError) as exc:
                     STORE.fail_pending(run_id, str(exc), claim_token=claimed["claim_token"])
                     return self._redirect(f"/projects/{project_id}?run={run_id}")
                 return self._redirect(f"/projects/{project_id}?run={run_id}")
-        except (ValueError, model.ModelError) as exc:
+        except (ValueError, ModelError) as exc:
             return self._send(400, error_page(str(exc)))
         return self._send(404, error_page("路径不存在", 404))
 

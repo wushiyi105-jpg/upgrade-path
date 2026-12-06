@@ -1,4 +1,4 @@
-# Upgrade Path 商用交付对照（0.3.2）
+# Upgrade Path 商用交付对照（0.4.0）
 
 对照 `D:\agent-portfolio\新项目立项与商用交付标准.md` v1.4。这里记录实际路径、已实现证据和仍未关闭的边界，不能把“有页面”当成“商用验收通过”。
 
@@ -14,15 +14,15 @@
 | 标准层 | 本项目实际路径 | 状态 |
 |---|---|---|
 | 领域 | `app/domain.py`：版本、依赖、风险评分、计划、任务和观察规则，纯函数 | 已实现；没有独立 `domain/` 目录 |
-| 用例 | `app/server.py` 的 POST 分支与 `app/store.py` 的领取/终态事务；`app/ai.py` 组织能力 | 部分实现；没有独立 `app/` 用例层，路由仍承担编排 |
-| 端口 | `app/model.py:complete` 是受控模型调用函数；`app/store.py` 暴露存储方法 | 部分实现；没有独立 `ports/` 协议目录 |
-| 适配器 | `app/store.py`（SQLite）、`app/model.py`（OpenAI 兼容 HTTP）、`app/security.py`（AES-GCM） | 已实现；直接注入 HTTP 处理器 |
+| 用例 | `app/ai.py` 组织能力与逐步确认；`app/adapters/sqlite_store.py` 的领取/终态事务；`app/server.py` 路由编排 | 部分实现；路由仍承担接口编排，业务规则在领域/AI 层 |
+| 端口 | `app/ports/__init__.py`：`StorePort`、`ModelClient` 协议 | 已实现；只声明实际调用的方法 |
+| 适配器 | `app/adapters/sqlite_store.py`（SQLite）、`app/adapters/openai_http.py`（OpenAI 兼容 HTTP）、`app/security.py`（AES-GCM） | 已实现；`app/store.py`、`app/model.py` 保留兼容导出 |
 | 接口 | `app/server.py`（HTML/JSON 路由）、`app/cli.py`（CLI）、`app/domain.py`（业务结果） | 已实现；没有 FastAPI |
-| 迁移 | `app/store.py:_init` 的建表与 `ALTER TABLE` 兼容旧库 | 部分实现；**没有 Alembic 版本化迁移** |
-| 依赖 | `pyproject.toml` 运行依赖 + `uv.lock`；dev 组含 ruff 与 JUnit reporter | 已实现；CI 用 `uv sync --locked` |
-| 主流程/导出 | `tests/test_server.py` 合成 HTTP 主流程；`/projects/<id>/export` JSON；UI 证据脚本 | 已实现；真实用户试用与真实模型验收未完成 |
+| 迁移 | `migrations/versions/0001_initial.py`、`0002_stepwise_pending.py`；启动时 `app/migrations.py` 运行 Alembic，旧 0.3.2 库先 stamp 基线 | 已实现；CI 单独执行旧库迁移并上传证据 |
+| 依赖 | `pyproject.toml` 运行依赖（含 Alembic）+ `uv.lock`；dev 组含 ruff 与 JUnit reporter | 已实现；CI 用 `uv sync --locked` |
+| 主流程/导出 | `tests/test_server.py` 合成 HTTP 主流程；`/projects/<id>/export` JSON；UI 证据脚本保存 `export.json` | 已实现；真实用户试用与真实模型验收未完成 |
 
-明确保留的未完成项：独立 `ports/` 与 `adapters/` 目录、Alembic 迁移、登录/多人权限、生产执行器。它们没有被现有页面或文档冒充为已完成。
+明确保留的未完成项：登录/多人权限、生产执行器、真实模型验收。独立 `ports/`/`adapters/` 与 Alembic 版本化迁移已在本版补齐，不再列为未完成。
 
 ## 页面与用户
 
@@ -31,7 +31,7 @@
 | 项目台 | `/` | 本机单用户 | 项目、计划、阻断、最近运行 | 打开项目 / 新建 | 空态、正常、失败提示 | 单列卡片，主操作在首屏 | 新建、项目详情 |
 | 新建项目 | `/projects/new` | 本机单用户 | 名称、仓库、版本、依赖 | 保存项目 | 输入错误就地提示 | 单列表单，字段不横向滚动 | 返回项目台 / 去项目详情 |
 | 项目工作台 | `/projects/<id>` | 本机单用户 | 依赖、风险证据、任务板、四项能力、发送确认 | 生成计划 / 运行能力 / 确认发送 | 空计划、部分结果、外部失败、回退 | 单列卡片，任务板可纵向阅读 | 返回项目台 / 设置 / 导出 |
-| 发送确认 | `/projects/<id>?pending=<id>` | 本机单用户 | 完整消息、摘要、端点、模型、预算 | 确认 / 取消 / 失败回退 | 待确认、运行中、失败、过期 | 详情折叠，按钮保持 44px | 返回项目详情 |
+| 发送确认 | `/projects/<id>?pending=<id>` | 本机单用户 | 当前第 N/3 步完整消息、工具轨迹、摘要、端点、模型、预算 | 确认本步 / 取消 / 失败回退 | 待确认、运行中、失败、过期、逐步推进 | 详情折叠，按钮保持 44px | 返回项目详情 |
 | 设置 | `/settings` | 本机单用户 | 模式、端点、模型、Key、超时、预算 | 保存 / 测试连接 | 已保存、Key 掩码、连接失败 | 单列表单 | 返回项目详情 / 帮助 |
 | 帮助 | `/help` | 访客 | 主流程、BYOK 四步、边界 | 返回工作台 | 静态 | 单列 | 项目台 |
 | 健康检查 | `/api/health` | 运维 | 版本与状态 | 无 | 200/503 | 不适用 | 不适用 |
@@ -41,12 +41,12 @@
 
 ## 数据、事务与迁移
 
-- SQLite 表：`projects`、`plans`、`tasks`、`ai_runs`、`pending_runs`、`settings`；稳定 ID、外键、唯一约束和服务层校验在 `app/store.py`。
+- SQLite 表：`projects`、`plans`、`ai_runs`、`pending_runs`、`settings` 和 `alembic_version`；稳定 ID、外键、唯一约束和服务层校验在 `app/adapters/sqlite_store.py`。
 - 事务：设置保存、预览创建、确认领取、结果 + 终态写回使用 `BEGIN IMMEDIATE`。确认后的 `claim_token` 与 `status='running'` 是唯一写回条件，迟到结果不能覆盖已恢复的 failed/expired 或已完成行。
 - 配置代：每次保存设置递增 `config_generation`，预览保存代次、Key 指纹、端点、模型、输出上限和内容摘要；确认时在同一事务内复核，任一变化即拒绝发送。
-- 计划版本：每个计划有单调 `version` 与内容 SHA-256；预览把版本/摘要写入待确认发送，确认和最终写回都在 `BEGIN IMMEDIATE` 内比较。预览后、模型在途或读取与提交之间修改计划时，旧结果被拒绝并保留当前计划，返回失败记录而不是覆盖。
-- 工具规划：BYOK 观察最多 3 个模型步骤，只允许四个登记只读工具；每一步记录输入摘要、模型输出、工具实际返回、决策与终止原因，模型不能改写用户粘贴的观察文本或直接写计划。
-- 迁移：当前是单文件 SQLite 初始化 + `ALTER TABLE` 兼容旧库，没有 Alembic。`uv.lock` 已提交，CI 运行 `uv lock --check` 并用 3.10/3.12 测试。
+- 项目/计划快照：预览保存项目摘要、计划版本/摘要与项目快照；确认时复核当前项目摘要，最终提交再比较计划版本/摘要。项目或计划在预览后修改时旧结果被拒绝，返回失败记录而不是覆盖。
+- 工具规划：BYOK 观察最多 3 步，但每一步单独确认；首步发送首次保存的原始消息，工具实际返回后构造下一步消息并恢复待确认，取消后不发送下一步。每步记录确认消息、内容摘要、模型输出、工具实际返回、决策与终止原因；模型不能改写用户粘贴的观察文本或直接写计划。
+- 迁移：Alembic `0001_initial` 是 0.3.2 基线，`0002_stepwise_pending` 增加项目快照、步数、轨迹和实际远端调用计数。启动时自动升级；旧库没有 `alembic_version` 时先 stamp 基线再升级，数据保留。`scripts/migration_evidence.py` 在 CI 中验证旧项目/计划保留和新列存在。
 - 保留/删除：本机数据目录由 `--db`/`APP_DB` 指定；清空 Key 只删除 `api_key_enc`/`key_hint`，不删除业务记录。没有自动保留期和删除工作流。
 
 ## 模型与工具

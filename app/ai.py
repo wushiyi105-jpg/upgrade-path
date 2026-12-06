@@ -152,85 +152,126 @@ def _finish_result(
     }
 
 
-def observe_model_loop(
+def _budget_result(
+    plan: dict[str, Any], trace: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Stop cleanly when the third confirmed step did not choose finish."""
+    return {
+        "capability": "observe",
+        "title": "工具观察",
+        "summary": "模型在 3 步预算内没有结束；已保留实际工具轨迹，未写入计划。",
+        "bullets": [
+            f"已确认并执行 {len(trace)} 步只读工具观察。",
+            "达到 3 步上限后停止，没有发出第四步请求。",
+            "计划未提交；可重新发起并缩小粘贴输出范围。",
+        ],
+        "confidence": 0.55,
+        "next_action": "人工复核工具轨迹后补充更聚焦的验证输出。",
+        "next_tool": "finish",
+        "trace": trace,
+        "model_driven": True,
+        "termination": "step_budget",
+        "steps": len(trace),
+    }
+
+
+def observe_model_step(
     project: dict[str, Any],
     plan: dict[str, Any],
     output: str,
+    trace: list[dict[str, Any]],
+    step: int,
     complete_fn: Any,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, int]]:
-    """Run a bounded model -> registered tool -> observation loop.
+    *,
+    messages: list[dict[str, str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, int], list[dict[str, Any]], bool]:
+    """Execute exactly one already-confirmed model step.
+
+    The caller must pass ``messages`` saved in the pending row for the first
+    step (and for every later step after its own preview/confirmation).  This
+    function never builds a replacement prompt for a step that was already
+    confirmed.  It returns ``(working_plan, result, usage, trace, finished)``;
+    when ``result`` is ``None`` the caller must persist the actual next-step
+    messages and ask the user for another confirmation before sending again.
 
     ``complete_fn`` performs one controlled HTTP request and returns an object
     with ``content``.  The model never receives a shell or a write tool.  The
     plan is only updated in memory here; the caller commits it through the
-    version-checked pending transaction after confirmation.
+    version-checked pending transaction after the final confirmation.
     """
-    current = plan
-    trace: list[dict[str, Any]] = []
-    usage = {"input_tokens": 0, "output_tokens": 0, "latency_ms": 0, "calls": 0}
-    for step in range(1, MAX_MODEL_STEPS + 1):
-        messages = build_observe_step_messages(project, current, output, trace, step)
-        result = complete_fn(messages)
-        usage["input_tokens"] += max(0, int(getattr(result, "input_tokens", 0)))
-        usage["output_tokens"] += max(0, int(getattr(result, "output_tokens", 0)))
-        usage["latency_ms"] += max(0, int(getattr(result, "latency_ms", 0)))
-        usage["calls"] += 1
-        action = parse_planning_output(getattr(result, "content", ""))
-        tool_name = action["tool"]
-        request_record = {
-            "step": step,
-            "tool_output_chars": len(str(output or "")),
-            "previous_tools": [entry.get("tool") for entry in trace],
-            "messages_digest": messages_digest(messages),
-            "model_output": str(getattr(result, "content", ""))[:2000],
-        }
-        if tool_name == "finish":
-            if not any(entry.get("tool") == "read_validation_output" for entry in trace):
-                raise ModelPlanError("finish 前必须先观察一次 read_validation_output")
-            trace.append(
-                {
-                    "step": step,
-                    "tool": "finish",
-                    "arguments": {},
-                    "observation": {"summary": action["decision"] or "模型结束"},
-                    "decision": action["decision"],
-                    "reason": action["reason"],
-                    "termination": "finish",
-                    "input": request_record,
-                }
-            )
-            return current, _finish_result(action, trace, "finish"), usage
-        if tool_name not in tools.TOOL_NAMES:
-            raise ModelPlanError(f"模型请求了未登记工具：{tool_name}")
-        arguments = action["arguments"]
-        if tool_name == "read_validation_output":
-            supplied = arguments.get("output")
-            if supplied is not None and str(supplied) != str(output or ""):
-                raise ModelPlanError("模型试图改写用户粘贴的验证输出，已拒绝")
-            actual_output = str(output or "")
-        else:
-            if arguments:
-                raise ModelPlanError(f"{tool_name} 不接受模型参数")
-            actual_output = ""
-        raw = tools.execute(tool_name, project, current, actual_output)
-        if tool_name == "read_validation_output":
-            current = raw["plan_after"]
-            observation = raw["observation"]
-        else:
-            observation = raw
+    if not 1 <= step <= MAX_MODEL_STEPS:
+        raise ModelPlanError("模型步骤超出 1–3 预算")
+    exact_messages = messages or build_observe_step_messages(
+        project, plan, output, trace, step
+    )
+    result = complete_fn(exact_messages)
+    usage = {
+        "input_tokens": max(0, int(getattr(result, "input_tokens", 0))),
+        "output_tokens": max(0, int(getattr(result, "output_tokens", 0))),
+        "latency_ms": max(0, int(getattr(result, "latency_ms", 0))),
+        "calls": 1,
+    }
+    action = parse_planning_output(getattr(result, "content", ""))
+    tool_name = action["tool"]
+    request_record = {
+        "step": step,
+        "tool_output_chars": len(str(output or "")),
+        "previous_tools": [entry.get("tool") for entry in trace],
+        "messages_digest": messages_digest(exact_messages),
+        "model_output": str(getattr(result, "content", ""))[:2000],
+    }
+    if tool_name == "finish":
+        if not any(entry.get("tool") == "read_validation_output" for entry in trace):
+            raise ModelPlanError("finish 前必须先观察一次 read_validation_output")
         trace.append(
             {
                 "step": step,
-                "tool": tool_name,
-                "arguments": {"chars": len(actual_output)} if tool_name == "read_validation_output" else {},
-                "observation": observation,
+                "tool": "finish",
+                "arguments": {},
+                "observation": {"summary": action["decision"] or "模型结束"},
                 "decision": action["decision"],
                 "reason": action["reason"],
-                "termination": "",
+                "termination": "finish",
                 "input": request_record,
             }
         )
-    raise ModelPlanError("模型工具循环超过 3 步，已停止且未写入计划")
+        return plan, _finish_result(action, trace, "finish"), usage, trace, True
+    if tool_name not in tools.TOOL_NAMES:
+        raise ModelPlanError(f"模型请求了未登记工具：{tool_name}")
+    arguments = action["arguments"]
+    if tool_name == "read_validation_output":
+        supplied = arguments.get("output")
+        if supplied is not None and str(supplied) != str(output or ""):
+            raise ModelPlanError("模型试图改写用户粘贴的验证输出，已拒绝")
+        actual_output = str(output or "")
+    else:
+        if arguments:
+            raise ModelPlanError(f"{tool_name} 不接受模型参数")
+        actual_output = ""
+    raw = tools.execute(tool_name, project, plan, actual_output)
+    if tool_name == "read_validation_output":
+        current = raw["plan_after"]
+        observation = raw["observation"]
+    else:
+        current = plan
+        observation = raw
+    trace.append(
+        {
+            "step": step,
+            "tool": tool_name,
+            "arguments": {"chars": len(actual_output)}
+            if tool_name == "read_validation_output"
+            else {},
+            "observation": observation,
+            "decision": action["decision"],
+            "reason": action["reason"],
+            "termination": "",
+            "input": request_record,
+        }
+    )
+    if step >= MAX_MODEL_STEPS:
+        return current, _budget_result(current, trace), usage, trace, True
+    return current, None, usage, trace, False
 
 
 def _finding_lines(plan: dict[str, Any]) -> list[str]:

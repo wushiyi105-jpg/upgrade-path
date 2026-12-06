@@ -2,7 +2,7 @@
 
 A dependency and API migration desk: turn version changes into risk decisions, a six-phase task board, migration commands, and reviewable verification records.
 
-Version `0.3.2` is a runnable product slice, **not a formal commercial acceptance**.
+Version `0.4.0` is a runnable product slice, **not a formal commercial acceptance**.
 
 ## What it does
 
@@ -24,7 +24,9 @@ Version `0.3.2` is a runnable product slice, **not a formal commercial acceptanc
 
 ## Capabilities
 
-All four capabilities run locally by default: judge, explain, generate, and tool observation. In BYOK mode, a user-supplied OpenAI-compatible endpoint is called only after reviewing and confirming the exact send scope. The preview is complete and untruncated, and is bound to endpoint, model, key ciphertext fingerprint, settings generation, content digest, timeout, and output ceiling. A pending send can be cancelled; an in-flight upstream request cannot be force-stopped. Failures can fall back to the local deterministic path.
+All four capabilities run locally by default: judge, explain, generate, and tool observation. In BYOK mode, a user-supplied OpenAI-compatible endpoint is called only after reviewing and confirming the exact send scope. The preview is complete and untruncated and is bound to a project snapshot, plan version, content digest, endpoint, model, key fingerprint, settings generation, timeout, and output ceiling. Tool observation may use at most three steps, but **each step is previewed and confirmed separately**; the first step sends the exact saved messages, and a later step is sent only after its actual tool observation has been shown and confirmed. A pending send can be cancelled; an in-flight upstream request cannot be force-stopped. Failures can fall back to the local deterministic path.
+
+The runtime is split into `app/ports` protocols and `app/adapters` implementations. Alembic migrations live in `migrations/`; a pre-Alembic 0.3.2 database is stamped at the baseline and upgraded with its project, plan, and run data preserved.
 
 ## Run
 
@@ -34,6 +36,6 @@ uv run python -m app.cli demo
 uv run python -m app.cli serve --port 8080
 ```
 
-CI runs domain, storage, HTTP-flow, full-preview, late-completion, read-only-tool, and synthetic-model endpoint tests on Python 3.10 and 3.12, plus a wheel install job and Chromium UI evidence. No real key or real provider is used.
+CI runs domain, storage, HTTP-flow, stepwise-confirmation, full-preview, late-completion, read-only-tool, and synthetic-model endpoint tests on Python 3.10 and 3.12, plus Alembic legacy migration, a wheel install job, and Chromium UI evidence. No real key or real provider is used.
 
 Author: Luo Zhizhi · GitHub @wushiyi105-jpg · 15071889700

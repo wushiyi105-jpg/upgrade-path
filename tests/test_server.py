@@ -210,6 +210,25 @@ class ServerTest(unittest.TestCase):
             },
         )
 
+    def _confirm_observe_steps(self, project_path, pending_id):
+        """Confirm each actual step and prove the sent messages equal its preview."""
+        for expected_step in (1, 2, 3):
+            pending = server.STORE.get_pending(pending_id)
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending["status"], "pending")
+            self.assertEqual(pending["observe_step"], expected_step)
+            self.assertEqual(pending["preview"], server.ai.preview_messages(pending["messages"]))
+            before = len(ModelHandler.calls)
+            status, _, location = self.request(
+                "POST", f"{project_path}/runs/{pending_id}/confirm"
+            )
+            self.assertEqual(status, 303)
+            self.assertEqual(len(ModelHandler.calls), before + 1)
+            self.assertEqual(ModelHandler.calls[before]["messages"], pending["messages"])
+            if "?pending=" not in location:
+                return location
+        self.fail("模型工具循环超过三个已确认步骤")
+
     def test_full_product_flow(self):
         status, page, _ = self.request("GET", "/")
         self.assertEqual(status, 200)
@@ -360,15 +379,14 @@ class ServerTest(unittest.TestCase):
         status, page, _ = self.request("GET", location)
         self.assertEqual(status, 200)
         self.assertIn(tail, page)
-        self.assertIn("查看完整发送内容", page)
+        self.assertIn("查看当前步骤完整发送内容", page)
         self.assertIn("SHA-256", page)
         self.assertEqual(ModelHandler.calls, [])
 
-        status, _, location = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
-        self.assertEqual(status, 303)
-        self.assertGreaterEqual(len(ModelHandler.calls), 1)
-        sent = "\n".join(message["content"] for message in ModelHandler.calls[0]["messages"])
+        sent = "\n".join(message["content"] for message in server.STORE.get_pending(pending_id)["messages"])
         self.assertIn(tail, sent)
+        location = self._confirm_observe_steps(project_path, pending_id)
+        self.assertEqual(len(ModelHandler.calls), 3)
         status, page, _ = self.request("GET", location)
         self.assertEqual(status, 200)
         self.assertIn("查看工具轨迹", page)
@@ -446,7 +464,8 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 303)
         pending_id = location.split("?pending=")[1]
-        self.assertEqual(self.request("POST", f"{project_path}/runs/{pending_id}/confirm")[0], 303)
+        final_location = self._confirm_observe_steps(project_path, pending_id)
+        self.assertIn("?run=", final_location)
         runs = server.STORE.list_ai_runs(project_id)
         self.assertEqual(len(runs), 1)
         pass_trace = runs[0]["output"]["trace"]
@@ -461,12 +480,93 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 303)
         pending_id = location.split("?pending=")[1]
-        self.assertEqual(self.request("POST", f"{project_path}/runs/{pending_id}/confirm")[0], 303)
+        self._confirm_observe_steps(project_path, pending_id)
         fail_trace = server.STORE.list_ai_runs(project_id)[0]["output"]["trace"]
         self.assertEqual(
             [step["tool"] for step in fail_trace],
             ["read_validation_output", "read_dependencies", "finish"],
         )
+
+    def test_observe_requires_new_confirmation_after_tool_return(self):
+        ModelHandler.observe_mode = True
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        first = server.STORE.get_pending(pending_id)
+        self.assertEqual(first["observe_step"], 1)
+        self.assertEqual(ModelHandler.calls, [])
+
+        status, _, location = self.request(
+            "POST", f"{project_path}/runs/{pending_id}/confirm"
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("?pending=", location)
+        self.assertEqual(len(ModelHandler.calls), 1)
+        second = server.STORE.get_pending(pending_id)
+        self.assertEqual(second["status"], "pending")
+        self.assertEqual(second["observe_step"], 2)
+        self.assertNotEqual(second["preview"], first["preview"])
+        self.assertIn("read_validation_output", second["preview"])
+        self.assertEqual(ModelHandler.calls[0]["messages"], first["messages"])
+
+        status, page, _ = self.request(
+            "POST", f"{project_path}/runs/{pending_id}/cancel"
+        )
+        self.assertEqual(status, 303)
+        status, page, _ = self.request(
+            "POST", f"{project_path}/runs/{pending_id}/confirm"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("cancelled", page)
+        self.assertEqual(len(ModelHandler.calls), 1)
+
+    def test_sensitive_tool_return_is_in_next_preview_before_send(self):
+        ModelHandler.observe_mode = True
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request(
+            "POST",
+            f"{project_path}/observe",
+            {"output": "PASS test_contract\nFAIL test_serializer"},
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(len(ModelHandler.calls), 1)
+        second = server.STORE.get_pending(pending_id)
+        self.assertIn("read_validation_output", second["preview"])
+        self.assertNotIn("read_dependencies", second["preview"])
+
+        self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(len(ModelHandler.calls), 2)
+        third = server.STORE.get_pending(pending_id)
+        self.assertEqual(third["observe_step"], 3)
+        self.assertIn("read_dependencies", third["preview"])
+        self.assertEqual(ModelHandler.calls[1]["messages"], second["messages"])
+
+    def test_project_change_after_preview_is_refused(self):
+        ModelHandler.observe_mode = True
+        self.assertEqual(self._configure_byok(daily=4)[0], 303)
+        project_path = self._create_project()
+        project_id = project_path.rsplit("/", 1)[1]
+        status, _, location = self.request(
+            "POST", f"{project_path}/observe", {"output": "PASS test_contract"}
+        )
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        project = server.STORE.get_project(project_id)
+        project["notes"] = "preview 后修改的项目备注"
+        server.STORE.update_project(project_id, project)
+        status, page, _ = self.request(
+            "POST", f"{project_path}/runs/{pending_id}/confirm"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("项目已更新", page)
+        self.assertEqual(ModelHandler.calls, [])
 
     def test_observe_rejects_unregistered_tool(self):
         ModelHandler.observe_mode = True

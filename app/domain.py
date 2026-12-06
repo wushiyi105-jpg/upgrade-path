@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 TITLE = "Upgrade Path"
+VERSION = "0.4.0"
 TAGLINE = "把依赖升级拆成可执行迁移路径，并给出兼容性风险、阻断项与回退边界。"
 
 PHASES = [
