@@ -74,6 +74,41 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def write_width_diagnostics(page, width: int, name: str) -> dict:
+    data = page.evaluate(
+        """(vw) => {
+          const rows = [];
+          for (const el of document.querySelectorAll('*')) {
+            const r = el.getBoundingClientRect();
+            if (r.right > vw + 1 || r.width > vw + 1) {
+              rows.push({
+                tag: el.tagName.toLowerCase(),
+                cls: String(el.className || '').slice(0, 80),
+                id: el.id || '',
+                left: Math.round(r.left),
+                right: Math.round(r.right),
+                width: Math.round(r.width),
+                scrollWidth: el.scrollWidth,
+                clientWidth: el.clientWidth,
+                text: (el.textContent || '').trim().slice(0, 100),
+              });
+            }
+          }
+          return {
+            viewport: vw,
+            documentScrollWidth: document.documentElement.scrollWidth,
+            documentClientWidth: document.documentElement.clientWidth,
+            bodyScrollWidth: document.body.scrollWidth,
+            rows: rows.slice(0, 80),
+          };
+        }""",
+        width,
+    )
+    target = OUT / (name + ".width.json")
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
 def png_size(path: Path) -> tuple[int, int]:
     header = path.read_bytes()[:24]
     if header[:8] != b"\x89PNG\r\n\x1a\n":
@@ -174,6 +209,7 @@ def main() -> None:
             layout = page.evaluate(
                 "({scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth})"
             )
+            write_width_diagnostics(page, width, name)
             if pixel_width != width:
                 raise RuntimeError(f"{name}: actual pixel width {pixel_width} != viewport {width}")
             if layout["scrollWidth"] > layout["clientWidth"] + 1:

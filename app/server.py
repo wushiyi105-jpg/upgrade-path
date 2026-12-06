@@ -95,7 +95,7 @@ def layout(title: str, body: str, active: str = "") -> str:
 <title>{esc(title)} · {esc(domain.TITLE)}</title>
 <style>
 :root{{--ink:#172033;--muted:#667085;--line:#e4e7ec;--paper:#f6f7f9;--brand:#165dff;--brand2:#0b3b9e;--red:#b42318;--amber:#b54708;--green:#067647}}
-*{{box-sizing:border-box}} body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}}
 .shell{{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}}
 .side{{background:#101828;color:#e4e7ec;padding:24px 18px;position:sticky;top:0;height:100vh}}
 .brand{{display:flex;gap:10px;align-items:center;margin-bottom:30px}} .mark{{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#7f56d9,#165dff);display:grid;place-items:center;font-weight:800;color:#fff}}
