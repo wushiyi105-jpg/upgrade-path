@@ -3,8 +3,20 @@
 - 版本：`0.3.1`
 - 状态：可运行产品切片，未正式验收
 - 分支：`codex/initial-build`
-- HEAD / CI：以远端分支最新提交与 GitHub Actions 为准
-- 作者：罗之之
+- 代码 SHA：`39e8f1f5499408ea53964eba8661a2b69556153c`（本文件所在提交仅补记证据，不改变运行代码）
+- 作者：罗之之（与用户全局署名偏好 `shiyi` 的冲突未静默改动，见整改报告）
+
+
+## 远端 CI 证据（代码 SHA 39e8f1f）
+
+- CI run：`47621243691`，结论：全部通过
+- lint：`145992577404` 通过；`uv lock --check` 通过
+- test (3.10)：`145992577469` 通过，24 个 unittest 全通过
+- test (3.12)：`145992577364` 通过，24 个 unittest 全通过
+- wheel：`145992577152` 通过，源码树外安装并 `upgrade-path --help` / 模块导入成功
+- ui-evidence：`145992577353` 通过；Chromium 9 张截图，1280/768/390/360 实际像素宽与视口一致，横向溢出均为 0
+- UI artifact：`15975497749`，`3,337,737` bytes，digest `sha256:2f7396baa4b8325ccf0db737f058ec1d6c21089b39518f218fc9732333fcf5ed`
+- UI manifest：`commit=39e8f1f...`，`full_preview_output_chars=3047`，尾部标记 `TAIL-UI-EVIDENCE-MUST-BE-VISIBLE`，`confirmation_exact_digest=true`
 
 ## 已实现
 
