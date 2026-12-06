@@ -546,11 +546,11 @@ class Store:
             expected_project_digest = str(request.get("project_digest", ""))
             if expected_project_digest:
                 project_row = conn.execute(
-                    "SELECT data FROM projects WHERE id=?", (project_id,)
+                    "SELECT * FROM projects WHERE id=?", (project_id,)
                 ).fetchone()
                 if not project_row:
                     refuse("项目已不存在，未发送")
-                if plan_digest(json.loads(project_row["data"])) != expected_project_digest:
+                if plan_digest(self._project(project_row)) != expected_project_digest:
                     refuse(
                         "项目已更新，旧预览未发送；请重新预览，系统已保留当前项目"
                     )
