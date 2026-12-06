@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-from . import ai, domain
+from . import ai, domain, model
 from .store import Store
 
 STORE: Store | None = None
@@ -27,6 +28,16 @@ def _badge(text: str, tone: str = "slate") -> str:
 
 def _risk_tone(risk: str) -> str:
     return {"high": "red", "medium": "amber", "low": "green"}.get(risk, "slate")
+
+
+def _provider_badge(provider: str) -> str:
+    labels = {
+        "local": ("本地模拟", "blue"),
+        "byok": ("BYOK 模型", "green"),
+        "local-fallback": ("本地回退", "amber"),
+    }
+    text, tone = labels.get(provider, (provider or "未知来源", "slate"))
+    return _badge(text, tone)
 
 
 def layout(title: str, body: str, active: str = "") -> str:
@@ -73,9 +84,9 @@ pre{{white-space:pre-wrap;word-break:break-word;background:#101828;color:#e4e7ec
 @media(max-width:520px){{.grid,.ai-grid{{grid-template-columns:1fr}}h1{{font-size:23px}}th:nth-child(3),td:nth-child(3){{display:none}}}}
 </style></head><body><div class="shell"><aside class="side">
 <div class="brand"><div class="mark">UP</div><div><b>{esc(domain.TITLE)}</b><small>dependency migration desk</small></div></div>
-{links}<div class="side-note">本地工作台<br>SQLite 持久化 · 模型能力为本地模拟<br>不做生产环境自动执行</div>
+{links}<div class="side-note">本地工作台 · SQLite<br>默认本地模拟；BYOK 需保存后确认发送<br>不做生产环境自动执行</div>
 </aside><main class="main"><div class="top"><div><h1>{esc(title)}</h1><p class="tag">{esc(domain.TAGLINE)}</p></div><a class="button ghost" href="/projects/new">+ 新建升级</a></div>{body}
-<div class="footer">Upgrade Path 0.2.0 · 原创项目 · 作者 罗之之 · GitHub @wushiyi105-jpg · 15071889700 · 仅本地/CI 模拟，不声称正式验收</div></main></div></body></html>'''
+<div class="footer">Upgrade Path 0.3.0 · 原创项目 · 作者 罗之之 · GitHub @wushiyi105-jpg · 15071889700 · 真实模型仅按 BYOK 确认发送，不声称正式验收</div></main></div></body></html>'''
 
 
 def dashboard_page() -> str:
@@ -107,7 +118,7 @@ def dashboard_page() -> str:
 <div class="card"><div class="metric-label">已完成任务</div><div class="metric">{stats["tasks_done"]}</div><span class="muted">来自任务板</span></div>
 </div>
 <div class="two"><div class="card"><h2>升级项目</h2>{project_table}</div>
-<div class="card"><h2>最近能力运行</h2><ul>{run_items}</ul><p class="muted">判断 / 解释 / 生成 / 工具观察均为本地确定性实现，CI 不调用真实模型。</p></div></div>''',
+<div class="card"><h2>最近能力运行</h2><ul>{run_items}</ul><p class="muted">默认使用本地确定性能力；BYOK 模式需在项目页核对发送范围并确认后才调用模型。</p></div></div>''',
         "dashboard",
     )
 
@@ -132,7 +143,48 @@ def new_project_page(error: str = "") -> str:
     )
 
 
-def project_page(project: dict, plan_row: dict | None, runs: list[dict], ai_result: dict | None = None) -> str:
+def pending_block(project: dict, pending: dict) -> str:
+    status = pending["status"]
+    tone = {"pending": "amber", "running": "blue", "failed": "red", "completed": "green", "cancelled": "slate", "expired": "slate"}.get(status, "slate")
+    status_label = {
+        "pending": "待确认发送",
+        "running": "正在调用",
+        "failed": "调用失败",
+        "completed": "已完成",
+        "cancelled": "已取消",
+        "expired": "确认已过期",
+    }.get(status, status)
+    request = pending.get("request", {})
+    error = f'<div class="error">{esc(pending["error"])}</div>' if pending.get("error") else ""
+    actions = ""
+    if status == "pending":
+        actions = (
+            f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/confirm" style="display:inline">'
+            f'<button type="submit">确认发送到 {esc(pending.get("model", "模型"))}</button></form>'
+            f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/cancel" style="display:inline;margin-left:8px">'
+            '<button class="ghost" type="submit">取消，不发送</button></form>'
+        )
+    elif status in {"failed", "expired"}:
+        actions = (
+            f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/fallback" style="display:inline">'
+            '<button type="submit">改用本地确定性能力</button></form>'
+            '<span class="muted" style="margin-left:10px">不会重试远端，不会重复计费</span>'
+        )
+    return f'''<div class="card"><h2>模型发送确认</h2>
+<p>{_badge(status_label, tone)} 能力：{esc(pending["capability"])} · 端点：<code>{esc(request.get("endpoint", ""))}</code> · 模型：<b>{esc(pending.get("model", ""))}</b></p>
+<p class="muted">预计输入 {esc(request.get("estimated_input_tokens", 0))} tokens · 输出上限 {esc(request.get("max_output_tokens", 0))} tokens · 超时 {esc(request.get("timeout_seconds", 0))} 秒 · 只发送下方预览，不发送 API Key 给页面。</p>
+{error}
+<pre>{esc(pending["preview"])}</pre>
+<div class="actions">{actions}</div></div>'''
+
+
+def project_page(
+    project: dict,
+    plan_row: dict | None,
+    runs: list[dict],
+    ai_result: dict | None = None,
+    pending: dict | None = None,
+) -> str:
     dependencies = project.get("dependencies", [])
     dep_rows = "".join(
         f'<tr><td><b>{esc(d["name"])}</b></td><td>{esc(d["current_version"])} → {esc(d["target_version"])}</td>'
@@ -180,14 +232,16 @@ def project_page(project: dict, plan_row: dict | None, runs: list[dict], ai_resu
     else:
         plan_html = '<div class="card empty"><b>还没有迁移计划</b><p>根据依赖列表生成风险判断、执行步骤和任务板。</p><form method="post" action="/projects/' + esc(project["id"]) + '/plan"><button type="submit">生成迁移计划</button></form></div>'
     run_items = "".join(
-        f'<li><b>{esc(r["output"].get("title", r["capability"]))}</b> · {esc(_fmt_date(r["created_at"]))}<br><span class="muted">{esc(r["output"].get("summary", ""))}</span></li>'
+        f'<li><b>{esc(r["output"].get("title", r["capability"]))}</b> {_provider_badge(r.get("provider", "local"))} · {esc(_fmt_date(r["created_at"]))}'
+        f'<br><span class="muted">{esc(r["output"].get("summary", ""))}</span></li>'
         for r in runs[:6]
     ) or "<li>还没有运行能力</li>"
     ai_html = ""
     if ai_result:
         bullets = "".join(f"<li>{esc(item)}</li>" for item in ai_result.get("bullets", []))
         code = f'<pre>{esc(ai_result["code"])}</pre>' if ai_result.get("code") else ""
-        ai_html = f'<div class="output"><b>{esc(ai_result.get("title", "能力输出"))}</b> {_badge("本地模拟", "blue")}<p>{esc(ai_result.get("summary", ""))}</p><ul>{bullets}</ul>{code}<p class="muted">下一步：{esc(ai_result.get("next_action", ""))}</p></div>'
+        ai_html = f'<div class="output"><b>{esc(ai_result.get("title", "能力输出"))}</b> {_provider_badge(ai_result.get("provider", "local"))}<p>{esc(ai_result.get("summary", ""))}</p><ul>{bullets}</ul>{code}<p class="muted">下一步：{esc(ai_result.get("next_action", ""))}</p></div>'
+    pending_html = pending_block(project, pending) if pending else ""
     return layout(
         project["name"],
         f'''<div class="card"><div style="display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap">
@@ -202,39 +256,57 @@ def project_page(project: dict, plan_row: dict | None, runs: list[dict], ai_resu
 <div class="ai-card"><b>解释</b><p>解释风险分与证据</p><form method="post" action="/projects/{esc(project["id"])}/ai/explain"><button>运行解释</button></form></div>
 <div class="ai-card"><b>生成</b><p>命令与迁移检查清单</p><form method="post" action="/projects/{esc(project["id"])}/ai/generate"><button>运行生成</button></form></div>
 <div class="ai-card"><b>工具观察</b><p>粘贴测试/迁移输出</p><form method="post" action="/projects/{esc(project["id"])}/observe"><textarea name="output" rows="3" placeholder="PASS test_contract&#10;FAIL test_serializer"></textarea><button>记录观察</button></form></div>
-</div><p class="muted">四项能力均使用本地确定性回退，不发送密钥、不调用外部模型。</p></div></div>
-{ai_html}{plan_html}
+</div><p class="muted">默认走本地确定性回退；BYOK 模式先展示完整发送范围，确认后才调用已保存的兼容端点。</p></div></div>
+{pending_html}{ai_html}{plan_html}
 <div class="two"><div class="card"><h2>能力运行记录</h2><ul>{run_items}</ul></div>
-<div class="card"><h2>边界与下一步</h2><p>这个版本覆盖项目、依赖、风险、计划、任务板和四项能力；还没有接真实模型、多人权限与生产执行器。</p><a href="/help">查看完整边界 →</a></div></div>''',
+<div class="card"><h2>边界与下一步</h2><p>这个版本已覆盖项目、依赖、风险、计划、任务板、四项能力与 BYOK 确认发送；仍没有多人权限、生产执行器和真实模型同 SHA 验收证据。</p><a href="/help">查看完整边界 →</a></div></div>''',
         "dashboard",
     )
 
 
-def settings_page(settings: dict, saved: bool = False) -> str:
+def settings_page(settings: dict, saved: bool = False, notice: str = "", notice_tone: str = "green") -> str:
+    key_state = (
+        f'已保存 {esc(settings.get("key_hint", ""))}；留空表示不改'
+        if settings.get("has_api_key")
+        else "尚未保存 Key"
+    )
+    notice_html = f'<div class="badge {esc(notice_tone)}">{esc(notice)}</div>' if notice else ""
     return layout(
         "模型与边界",
-        f'''<div class="card"><h2>能力配置</h2>{'<div class="badge green">已保存</div>' if saved else ''}
+        f'''<div class="card"><h2>能力配置</h2>{'<div class="badge green">已保存</div>' if saved else ''} {notice_html}
 <form method="post" action="/settings">
-<div class="row"><div><label>运行模式</label><select name="provider_mode"><option value="local-simulation" {"selected" if settings.get("provider_mode") == "local-simulation" else ""}>本地模拟（当前唯一可运行模式）</option><option value="byok-placeholder" {"selected" if settings.get("provider_mode") == "byok-placeholder" else ""}>BYOK 占位（不执行）</option></select></div>
-<div><label>模型名称</label><input name="model_name" value="{esc(settings.get("model_name", ""))}" placeholder="upgrade-path-local"></div></div>
-<div><label>兼容端点（仅记录，不请求）</label><input name="base_url" value="{esc(settings.get("base_url", ""))}" placeholder="https://example.com/v1"></div>
-<div><label>密钥提示（不要填真实 Key）</label><input name="key_hint" value="{esc(settings.get("key_hint", ""))}" placeholder="sk-…仅用于界面识别"></div>
-<label>边界说明</label><textarea name="note" rows="4">{esc(settings.get("note", ""))}</textarea>
+<div class="row"><div><label>运行模式</label><select name="provider_mode">
+<option value="local-simulation" {"selected" if settings.get("provider_mode") == "local-simulation" else ""}>本地确定性模拟（无需 Key）</option>
+<option value="byok" {"selected" if settings.get("provider_mode") == "byok" else ""}>BYOK 真实模型（确认后发送）</option>
+</select></div>
+<div><label>模型名称</label><input name="model_name" value="{esc(settings.get("model_name", ""))}" placeholder="gpt-4.1-mini / 兼容模型名"></div></div>
+<label>OpenAI 兼容端点</label><input name="base_url" value="{esc(settings.get("base_url", ""))}" placeholder="https://api.example.com/v1">
+<div class="row"><div><label>API Key（只写，不回显）</label><input type="password" name="api_key" autocomplete="new-password" placeholder="{esc("留空保持已保存 Key" if settings.get("has_api_key") else "sk-… 仅发送到你配置的端点")}"><p class="muted">{key_state} · 服务端 AES-GCM 加密后存 SQLite，页面只显示末四位。</p></div>
+<div><label>清空已保存 Key</label><select name="clear_key"><option value="">否</option><option value="1">是，删除已保存 Key</option></select></div></div>
+<div class="row"><div><label>单次超时（秒，1–60）</label><input type="number" min="1" max="60" name="timeout_seconds" value="{esc(settings.get("timeout_seconds", 20))}"></div>
+<div><label>输出上限 tokens（64–4000）</label><input type="number" min="64" max="4000" name="max_output_tokens" value="{esc(settings.get("max_output_tokens", 600))}"></div></div>
+<div class="row"><div><label>每日 BYOK 调用上限（1–200）</label><input type="number" min="1" max="200" name="daily_run_limit" value="{esc(settings.get("daily_run_limit", 20))}"></div>
+<div><label>备注</label><input name="note" value="{esc(settings.get("note", ""))}" placeholder="例如：仅团队测试端点"></div></div>
 <div class="actions"><button type="submit">保存配置</button></div></form></div>
-<div class="card"><h2>为什么现在不接真实模型</h2><p>本仓阶段目标是先把业务对象、持久化、四项能力接口和 CI 行为跑通。真实模型需要用户自己的 Key、服务端加密、发送范围确认、预算与失败恢复；这些不能在未确认的情况下用占位实现冒充完成。</p><p class="muted">当前所有能力输出都来自 <code>app/ai.py</code> 的确定性规则，并在页面标注“本地模拟”。</p></div>''',
+<div class="card"><h2>连接检查</h2><p>先保存 BYOK 配置，再用已保存的 Key 发一条固定 16-token 的最小请求。这个检查不写入能力运行记录，也不会读取项目内容。</p>
+<form method="post" action="/settings/test"><button class="secondary" type="submit">测试 BYOK 连接</button></form></div>
+<div class="card"><h2>真实模型边界</h2><p>BYOK 运行分两步：先生成发送范围预览，用户在项目页确认后才会向端点发送。Key 只存在服务端密文；不把 Key 传给浏览器、日志或导出 JSON。每次调用有超时、输出上限和每日次数预算，失败后可回退本地确定性能力，不自动重试。</p><p class="muted">本地模式不访问网络。真实模型输出仍可能错误，页面标注来源；当前没有多人权限、账单对账和生产执行器，不声称正式商用验收。</p></div>''',
         "settings",
     )
+
 
 
 def help_page() -> str:
     return layout(
         "使用说明",
         '''<div class="card"><h2>一条主流程</h2><ol><li>新建项目，填写版本路径与依赖列表。</li><li>生成迁移计划，查看风险分、阻断项和六阶段任务板。</li><li>运行判断/解释/生成，得到可执行命令与证据说明。</li><li>把测试或迁移工具输出粘贴到“工具观察”，任务板会按通过/失败更新。</li><li>导出 JSON，留作评审或交接。</li></ol></div>
-<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>四项能力是本地确定性模拟，不调用真实模型、不消耗 Key。</li><li>没有多人权限、审批流、真实模型预算与并发控制。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
+<div class="card"><h2>BYOK 真实模型</h2><ol><li>在“模型与边界”填入 OpenAI 兼容端点、模型名与 API Key，保存后测试连接。</li><li>在项目页运行能力时，系统只生成“发送确认”，不会立刻联网。</li><li>核对预览中的项目、依赖、计划与工具输出范围，再点确认。</li><li>调用有 1–60 秒超时、输出上限和每日次数预算；失败可回退本地确定性能力，不自动重试。</li></ol><p class="muted">API Key 由服务端加密保存，页面只显示末四位；导出 JSON 不含 Key。</p></div>
+<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>本地模式是确定性模拟；BYOK 输出由你配置的模型生成，可能错误，页面会标注来源。</li><li>没有多人权限、审批流、账单对账与真实模型同 SHA 验收证据。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
 <div class="card"><h2>入口</h2><p><code>python -m app.cli demo</code> 运行端到端样例；<code>python -m app.cli serve --port 8080</code> 启动工作台。</p></div>
 <div class="card"><h2>作者与联系</h2><p>罗之之 · GitHub <a href="https://github.com/wushiyi105-jpg">@wushiyi105-jpg</a> · 15071889700</p></div>''',
         "help",
     )
+
 
 
 def error_page(message: str, code: int = 400) -> str:
@@ -275,25 +347,46 @@ class Handler(BaseHTTPRequestHandler):
         return {key: values[-1] for key, values in parse_qs(raw, keep_blank_values=True).items()}
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
         if path == "/":
             return self._send(200, dashboard_page())
         if path == "/projects/new":
             return self._send(200, new_project_page())
         if path == "/settings":
-            return self._send(200, settings_page(STORE.get_settings()))
+            notice = ""
+            tone = "green"
+            if query.get("saved"):
+                notice = "配置已保存"
+            if query.get("test", [""])[0] == "ok":
+                notice = f'连接成功 · {query.get("ms", ["0"])[0]} ms'
+            if query.get("test_error"):
+                notice = f'连接失败：{query["test_error"][0]}'
+                tone = "red"
+            return self._send(200, settings_page(STORE.get_settings(), bool(query.get("saved")), notice, tone))
         if path == "/help":
             return self._send(200, help_page())
         if path == "/api/health":
-            return self._json(200, {"ok": True, "product": domain.TITLE, "version": "0.2.0"})
+            return self._json(200, {"ok": True, "product": domain.TITLE, "version": "0.3.0"})
         match = re.fullmatch(r"/projects/([a-f0-9]+)", path)
         if match:
             project = STORE.get_project(match.group(1))
             if not project:
                 return self._send(404, error_page("项目不存在", 404))
+            pending = None
+            for key in ("pending", "run"):
+                if query.get(key):
+                    pending = STORE.get_pending(query[key][0], project["id"])
+                    break
             return self._send(
                 200,
-                project_page(project, STORE.latest_plan(project["id"]), STORE.list_ai_runs(project["id"])),
+                project_page(
+                    project,
+                    STORE.latest_plan(project["id"]),
+                    STORE.list_ai_runs(project["id"]),
+                    pending=pending,
+                ),
             )
         match = re.fullmatch(r"/projects/([a-f0-9]+)/export", path)
         if match:
@@ -302,13 +395,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, error_page("项目不存在", 404))
             payload = {
                 "product": domain.TITLE,
-                "version": "0.2.0",
+                "version": "0.3.0",
                 "project": project,
                 "plan": STORE.latest_plan(project["id"]),
                 "ai_runs": STORE.list_ai_runs(project["id"], 50),
             }
             return self._json(200, payload, f"upgrade-path-{project['name']}.json")
         return self._send(404, error_page("页面不存在", 404))
+
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -319,7 +413,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect(f"/projects/{project['id']}")
             if path == "/settings":
                 STORE.save_settings(form)
-                return self._send(200, settings_page(STORE.get_settings(), True))
+                return self._redirect("/settings?saved=1")
+            if path == "/settings/test":
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") != "byok":
+                    raise ValueError("当前不是 BYOK 模式，请先保存 BYOK 配置")
+                try:
+                    result = model.complete(
+                        base_url=str(settings["base_url"]),
+                        api_key=STORE.get_api_key(),
+                        model=str(settings["model_name"]),
+                        messages=[
+                            {"role": "system", "content": "这是连接检查。只回复 OK。"},
+                            {"role": "user", "content": "OK"},
+                        ],
+                        max_tokens=16,
+                        timeout=float(settings["timeout_seconds"]),
+                    )
+                except (ValueError, model.ModelError) as exc:
+                    return self._redirect(f"/settings?test_error={quote(str(exc)[:500])}")
+                return self._redirect(f"/settings?test=ok&ms={result.latency_ms}")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/plan", path)
             if match:
                 project = STORE.get_project(match.group(1))
@@ -342,8 +455,35 @@ class Handler(BaseHTTPRequestHandler):
                 plan_row = STORE.latest_plan(match.group(1))
                 if not project or not plan_row:
                     raise ValueError("请先生成迁移计划")
-                output = ai.run(match.group(2), project, plan_row["data"])
-                STORE.save_ai_run(project["id"], plan_row["id"], match.group(2), {}, output)
+                capability = match.group(2)
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") == "byok":
+                    api_key = STORE.get_api_key()
+                    messages = ai.build_remote_messages(capability, project, plan_row["data"], {})
+                    preview = ai.preview_messages(messages)
+                    request_json = {
+                        "endpoint": model.endpoint(str(settings["base_url"])),
+                        "model": str(settings["model_name"]),
+                        "max_output_tokens": int(settings["max_output_tokens"]),
+                        "timeout_seconds": int(settings["timeout_seconds"]),
+                        "estimated_input_tokens": max(1, sum(len(m["content"]) for m in messages) // 4),
+                        "key_fingerprint": hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12],
+                    }
+                    pending = STORE.create_pending(
+                        project["id"],
+                        plan_row["id"],
+                        capability,
+                        {},
+                        messages,
+                        preview,
+                        request_json,
+                        provider="byok",
+                        model=str(settings["model_name"]),
+                        daily_limit=int(settings["daily_run_limit"]),
+                    )
+                    return self._redirect(f"/projects/{project['id']}?pending={pending['id']}")
+                output = ai.run(capability, project, plan_row["data"])
+                STORE.save_ai_run(project["id"], plan_row["id"], capability, {}, output)
                 return self._redirect(f"/projects/{project['id']}")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/observe", path)
             if match:
@@ -351,13 +491,124 @@ class Handler(BaseHTTPRequestHandler):
                 plan_row = STORE.latest_plan(match.group(1))
                 if not project or not plan_row:
                     raise ValueError("请先生成迁移计划")
-                updated, output = ai.observe(project, plan_row["data"], form.get("output", ""))
+                payload = {"output": form.get("output", "")}
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") == "byok":
+                    api_key = STORE.get_api_key()
+                    messages = ai.build_remote_messages("observe", project, plan_row["data"], payload)
+                    preview = ai.preview_messages(messages)
+                    request_json = {
+                        "endpoint": model.endpoint(str(settings["base_url"])),
+                        "model": str(settings["model_name"]),
+                        "max_output_tokens": int(settings["max_output_tokens"]),
+                        "timeout_seconds": int(settings["timeout_seconds"]),
+                        "estimated_input_tokens": max(1, sum(len(m["content"]) for m in messages) // 4),
+                        "key_fingerprint": hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12],
+                    }
+                    pending = STORE.create_pending(
+                        project["id"],
+                        plan_row["id"],
+                        "observe",
+                        payload,
+                        messages,
+                        preview,
+                        request_json,
+                        provider="byok",
+                        model=str(settings["model_name"]),
+                        daily_limit=int(settings["daily_run_limit"]),
+                    )
+                    return self._redirect(f"/projects/{project['id']}?pending={pending['id']}")
+                updated, output = ai.observe(project, plan_row["data"], payload["output"])
                 STORE.update_plan(plan_row["id"], updated)
-                STORE.save_ai_run(project["id"], plan_row["id"], "observe", {"output": form.get("output", "")}, output)
+                STORE.save_ai_run(project["id"], plan_row["id"], "observe", payload, output)
                 return self._redirect(f"/projects/{project['id']}")
-        except ValueError as exc:
+            match = re.fullmatch(r"/projects/([a-f0-9]+)/runs/([a-f0-9]+)/(confirm|cancel|fallback)", path)
+            if match:
+                project_id, run_id, action = match.groups()
+                project = STORE.get_project(project_id)
+                pending = STORE.get_pending(run_id, project_id)
+                if not project or not pending:
+                    raise ValueError("发送确认不存在")
+                if action == "cancel":
+                    if not STORE.cancel_pending(run_id, project_id):
+                        raise ValueError("只有待确认的发送可以取消")
+                    return self._redirect(f"/projects/{project_id}")
+                if action == "fallback":
+                    if pending["status"] not in {"failed", "expired"}:
+                        raise ValueError("只有失败或过期的发送可以回退")
+                    output = ai.run(
+                        pending["capability"],
+                        project,
+                        STORE.latest_plan(project_id)["data"],
+                        pending["payload"],
+                    )
+                    if pending["capability"] == "observe":
+                        updated, _ = ai.observe(
+                            project, STORE.latest_plan(project_id)["data"], pending["payload"].get("output", "")
+                        )
+                        STORE.update_plan(pending["plan_id"], updated)
+                    output["provider"] = "local-fallback"
+                    output["fallback_from"] = "byok"
+                    STORE.save_ai_run(
+                        project_id,
+                        pending["plan_id"],
+                        pending["capability"],
+                        pending["payload"],
+                        output,
+                        provider="local-fallback",
+                    )
+                    STORE.complete_pending(run_id)
+                    return self._redirect(f"/projects/{project_id}")
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") != "byok":
+                    STORE.fail_pending(run_id, "运行模式已切回本地，未发送；可回退本地能力")
+                    raise ValueError("运行模式已切回本地，未发送")
+                api_key = STORE.get_api_key()
+                fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+                if fingerprint != pending["request"].get("key_fingerprint"):
+                    STORE.fail_pending(run_id, "API Key 已变更，未发送；请重新预览，或回退本地能力")
+                    raise ValueError("API Key 已变更，未发送")
+                claimed = STORE.claim_pending(run_id, project_id, int(settings["daily_run_limit"]))
+                try:
+                    result = model.complete(
+                        base_url=str(claimed["request"]["endpoint"]),
+                        api_key=api_key,
+                        model=str(claimed["request"]["model"]),
+                        messages=claimed["messages"],
+                        max_tokens=int(claimed["request"]["max_output_tokens"]),
+                        timeout=float(claimed["request"]["timeout_seconds"]),
+                    )
+                    output = ai.parse_model_output(claimed["capability"], result.content)
+                    output["provider"] = "byok"
+                    output["model"] = claimed["request"]["model"]
+                    output["latency_ms"] = result.latency_ms
+                    if claimed["capability"] == "observe":
+                        plan_row = STORE.latest_plan(project_id)
+                        updated, _ = ai.observe(
+                            project, plan_row["data"], claimed["payload"].get("output", "")
+                        )
+                        STORE.update_plan(plan_row["id"], updated)
+                    STORE.save_ai_run(
+                        project_id,
+                        claimed["plan_id"],
+                        claimed["capability"],
+                        claimed["payload"],
+                        output,
+                        provider="byok",
+                        model=str(claimed["request"]["model"]),
+                        latency_ms=result.latency_ms,
+                        input_tokens=result.input_tokens,
+                        output_tokens=result.output_tokens,
+                    )
+                    STORE.complete_pending(run_id)
+                except (ValueError, model.ModelError) as exc:
+                    STORE.fail_pending(run_id, str(exc))
+                    return self._redirect(f"/projects/{project_id}?run={run_id}")
+                return self._redirect(f"/projects/{project_id}")
+        except (ValueError, model.ModelError) as exc:
             return self._send(400, error_page(str(exc)))
         return self._send(404, error_page("路径不存在", 404))
+
 
     def log_message(self, fmt: str, *args: object) -> None:
         return

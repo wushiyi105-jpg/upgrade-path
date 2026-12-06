@@ -1,8 +1,8 @@
 """Upgrade Path domain model.
 
 The module is intentionally dependency-free: it can run in CI without a model
-provider or network access. Model-facing capabilities live in ``app.ai`` and
-always label their output as local simulation.
+provider or network access. Model-facing capabilities live in ``app.ai``;
+local rules remain the deterministic fallback and BYOK is opt-in.
 """
 from __future__ import annotations
 
@@ -313,8 +313,8 @@ def apply_observation(plan: dict[str, Any], output: str) -> tuple[dict[str, Any]
     updated["tasks"] = [dict(task) for task in plan.get("tasks", [])]
     text = str(output or "")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    passed = sum(1 for line in lines if re.search(r"\b(PASS|PASSED|OK)\b", line, re.I))
-    failed = sum(1 for line in lines if re.search(r"\b(FAIL|FAILED|ERROR)\b", line, re.I))
+    passed = sum(1 for line in lines if re.search(r"\b(PASS|PASSED|OK)\b", line, re.IGNORECASE))
+    failed = sum(1 for line in lines if re.search(r"\b(FAIL|FAILED|ERROR)\b", line, re.IGNORECASE))
     if not lines:
         raise ValueError("请粘贴测试或迁移工具输出")
     status = "pass" if failed == 0 and passed > 0 else ("fail" if failed else "partial")

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from . import ai, domain
+from . import domain
 from .store import Store
 
 
