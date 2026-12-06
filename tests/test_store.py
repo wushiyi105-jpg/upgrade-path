@@ -1,7 +1,8 @@
 import sqlite3
 import tempfile
+import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app import ai, domain
@@ -156,6 +157,151 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.list_ai_runs(project["id"]), [])
         self.assertEqual(self.store.latest_plan(project["id"])["version"], 2)
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "failed")
+
+    def _byok_setup(self, daily_limit: int = 1):
+        project = self.store.create_project(self._project())
+        plan = self.store.save_plan(project["id"], domain.build_plan(project))
+        settings = self.store.save_settings(
+            {
+                "provider_mode": "byok",
+                "base_url": "http://127.0.0.1:9/v1",
+                "model_name": "synthetic-model",
+                "api_key": "sk-test-secret-1234",
+                "timeout_seconds": "2",
+                "max_output_tokens": "128",
+                "daily_run_limit": str(daily_limit),
+            }
+        )
+        return project, plan, settings
+
+    def _pending(self, project, plan, settings, capability="judge", messages=None):
+        return self.store.create_pending(
+            project["id"],
+            plan["id"],
+            capability,
+            {},
+            messages or [{"role": "user", "content": "hi"}],
+            "[user]\nhi",
+            {
+                "key_fingerprint": settings["key_fingerprint"],
+                "config_generation": settings["config_generation"],
+                "plan_version": plan["version"],
+                "plan_digest": plan_digest(plan["data"]),
+            },
+            provider="byok",
+            model="synthetic-model",
+            daily_limit=10,
+        )
+
+    def test_multistep_pending_attempt_still_counts_against_budget(self):
+        project, plan, settings = self._byok_setup(daily_limit=1)
+        pending = self._pending(project, plan, settings)
+        claimed = self.store.claim_pending(pending["id"], project["id"])
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+        self.assertTrue(
+            self.store.advance_observe_pending(
+                pending["id"],
+                project["id"],
+                claimed["claim_token"],
+                plan_snapshot=plan["data"],
+                trace=[{"tool": "read_validation_output"}],
+                step=2,
+                messages=[{"role": "user", "content": "next"}],
+                preview="[user]\nnext",
+                request_json={"plan_version": plan["version"]},
+            )
+        )
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "pending")
+        with self.assertRaisesRegex(ValueError, "预算已用完"):
+            self.store.claim_pending(pending["id"], project["id"])
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+        self.assertTrue(self.store.cancel_pending(pending["id"], project["id"]))
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+
+    def test_failed_and_cancelled_attempts_are_never_removed(self):
+        project, plan, settings = self._byok_setup(daily_limit=2)
+        first = self._pending(project, plan, settings, messages=[{"role": "user", "content": "one"}])
+        claimed = self.store.claim_pending(first["id"], project["id"])
+        self.assertTrue(self.store.fail_pending(first["id"], "synthetic failure", claim_token=claimed["claim_token"]))
+        second = self._pending(project, plan, settings, messages=[{"role": "user", "content": "two"}])
+        claimed = self.store.claim_pending(second["id"], project["id"])
+        self.assertTrue(
+            self.store.advance_observe_pending(
+                second["id"],
+                project["id"],
+                claimed["claim_token"],
+                plan_snapshot=plan["data"],
+                trace=[],
+                step=2,
+                messages=[{"role": "user", "content": "next"}],
+                preview="[user]\nnext",
+                request_json={},
+            )
+        )
+        self.assertTrue(self.store.cancel_pending(second["id"], project["id"]))
+        self.assertEqual(self.store.remote_attempts_today(), 2)
+
+    def test_budget_uses_attempt_time_not_pending_created_at(self):
+        project, plan, settings = self._byok_setup(daily_limit=2)
+        first = self._pending(project, plan, settings)
+        self.store.claim_pending(first["id"], project["id"])
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET created_at=? WHERE id=?", (yesterday, first["id"])
+            )
+            conn.execute(
+                "INSERT INTO remote_attempts (id,pending_id,project_id,provider,attempted_at)"
+                " VALUES ('yesterday','old','p','byok',?)",
+                (yesterday,),
+            )
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+        second = self._pending(project, plan, settings, messages=[{"role": "user", "content": "two"}])
+        self.store.claim_pending(second["id"], project["id"])
+        self.assertEqual(self.store.remote_attempts_today(), 2)
+        with self.assertRaisesRegex(ValueError, "预算已用完"):
+            self.store.create_pending(
+                project["id"],
+                plan["id"],
+                "explain",
+                {},
+                [{"role": "user", "content": "three"}],
+                "[user]\nthree",
+                {
+                    "key_fingerprint": settings["key_fingerprint"],
+                    "config_generation": settings["config_generation"],
+                },
+                provider="byok",
+                model="synthetic-model",
+                daily_limit=2,
+            )
+
+    def test_concurrent_claims_are_serialized_by_budget(self):
+        project, plan, settings = self._byok_setup(daily_limit=1)
+        first = self._pending(project, plan, settings, messages=[{"role": "user", "content": "one"}])
+        second = self._pending(project, plan, settings, messages=[{"role": "user", "content": "two"}])
+        results: list[str] = []
+        lock = threading.Lock()
+
+        def claim(pending_id: str):
+            try:
+                self.store.claim_pending(pending_id, project["id"])
+                outcome = "ok"
+            except ValueError as exc:
+                outcome = "budget" if "预算已用完" in str(exc) else "other"
+            with lock:
+                results.append(outcome)
+
+        threads = [
+            threading.Thread(target=claim, args=(first["id"],)),
+            threading.Thread(target=claim, args=(second["id"],)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(sorted(results), ["budget", "ok"])
+        self.assertEqual(self.store.remote_attempts_today(), 1)
 
     def test_stats(self):
         project = self.store.create_project(self._project())

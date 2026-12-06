@@ -366,6 +366,53 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("预算已用完", page)
 
+    def test_failed_byok_send_still_consumes_budget(self):
+        self.assertEqual(self._configure_byok(daily=1)[0], 303)
+        project_path = self._create_project()
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        ModelHandler.fail = True
+        self.assertEqual(self.request("POST", f"{project_path}/runs/{pending_id}/confirm")[0], 303)
+        self.assertEqual(len(ModelHandler.calls), 1)
+        status, page, _ = self.request("POST", f"{project_path}/ai/explain")
+        self.assertEqual(status, 400)
+        self.assertIn("预算已用完", page)
+
+    def test_concurrent_confirmations_cannot_exceed_daily_budget(self):
+        self.assertEqual(self._configure_byok(daily=1)[0], 303)
+        project_path = self._create_project()
+        status, _, first = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        status, _, second = self.request("POST", f"{project_path}/ai/explain")
+        self.assertEqual(status, 303)
+        first_id = first.split("?pending=")[1]
+        second_id = second.split("?pending=")[1]
+        ModelHandler.block_event = threading.Event()
+        ModelHandler.entered_event = threading.Event()
+        results: dict[str, tuple] = {}
+
+        def confirm(key: str, pending_id: str):
+            results[key] = self.request(
+                "POST", f"{project_path}/runs/{pending_id}/confirm"
+            )
+
+        threads = [
+            threading.Thread(target=confirm, args=("judge", first_id)),
+            threading.Thread(target=confirm, args=("explain", second_id)),
+        ]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(ModelHandler.entered_event.wait(2))
+        time.sleep(0.2)
+        ModelHandler.block_event.set()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(len(ModelHandler.calls), 1)
+        statuses = sorted(value[0] for value in results.values())
+        self.assertEqual(statuses, [303, 400])
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
+
     def test_long_tail_is_visible_and_exactly_sent(self):
         ModelHandler.observe_mode = True
         self.assertEqual(self._configure_byok(daily=4)[0], 303)

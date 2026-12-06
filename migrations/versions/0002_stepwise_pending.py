@@ -15,10 +15,10 @@ branch_labels = None
 depends_on = None
 
 COLUMNS = (
-    ("project_snapshot", sa.Text(), "'{}'"),
-    ("project_digest", sa.Text(), "''"),
+    ("project_snapshot", sa.Text(), "{}"),
+    ("project_digest", sa.Text(), ""),
     ("observe_step", sa.Integer(), "1"),
-    ("trace_json", sa.Text(), "'[]'"),
+    ("trace_json", sa.Text(), "[]"),
     ("remote_calls", sa.Integer(), "0"),
 )
 

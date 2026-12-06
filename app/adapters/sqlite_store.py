@@ -378,11 +378,25 @@ class Store:
         return security.decrypt_secret(encrypted, self.key_path)
 
     def _attempts_today(self, conn: sqlite3.Connection) -> int:
-        today = datetime.now(timezone.utc).date().isoformat()
+        """Count actual BYOK request attempts issued today (UTC).
+
+        ``remote_attempts`` is append-only and is written in the same
+        transaction that authorizes the request, before any network call.  It
+        therefore counts pending, expired, cancelled, failed and completed rows
+        identically, and it is not affected by a pending row being returned to
+        the ``pending`` state for a later step.
+        """
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(
+            timespec="seconds"
+        )
+        end = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat(
+            timespec="seconds"
+        )
         row = conn.execute(
-            "SELECT COALESCE(SUM(remote_calls),0) AS n FROM pending_runs WHERE provider='byok'"
-            " AND status IN ('running','failed','completed','cancelled') AND substr(created_at,1,10)=?",
-            (today,),
+            "SELECT COUNT(*) AS n FROM remote_attempts"
+            " WHERE provider='byok' AND attempted_at>=? AND attempted_at<?",
+            (start, end),
         ).fetchone()
         return int(row["n"])
 
@@ -558,6 +572,14 @@ class Store:
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
             token = uuid.uuid4().hex
+            # The attempt row is inserted before the network call and in the
+            # same transaction as the claim.  If the process dies after this
+            # point, the budget still treats the authorization as consumed.
+            conn.execute(
+                "INSERT INTO remote_attempts"
+                " (id,pending_id,project_id,provider,attempted_at) VALUES (?,?,?,?,?)",
+                (uuid.uuid4().hex, run_id, project_id, str(row["provider"] or "byok"), now),
+            )
             conn.execute(
                 "UPDATE pending_runs SET status='running', claim_token=?, started_at=?, remote_calls=remote_calls+1"
                 " WHERE id=? AND status='pending'",

@@ -70,7 +70,7 @@ jobs:
           cd /tmp
           upgrade-path --help
           python -c "import app.server, app.tools, migrations; print('wheel import ok')"
-          python -c "import pathlib, tempfile; from app.store import Store; from app.migrations import current_revision; p=pathlib.Path(tempfile.mkdtemp())/'wheel.db'; Store(p); assert current_revision(p)=='0002_stepwise_pending'; print('wheel migration ok')"
+          python -c "import pathlib, tempfile; from app.store import Store; from app.migrations import current_revision; p=pathlib.Path(tempfile.mkdtemp())/'wheel.db'; Store(p); assert current_revision(p)=='0003_remote_attempts'; print('wheel migration ok')"
   migration:
     runs-on: ubuntu-latest
     steps:
