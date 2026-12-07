@@ -21,8 +21,52 @@ class ModelHandler(BaseHTTPRequestHandler):
     fail = False
     observe_mode = False
     illegal_tool = False
+    plan_invalid = False
+    plan_variant = "canary"
     block_event = None
     entered_event = None
+
+    def _plan_content(self, prompt):
+        marker = "输入 JSON："
+        index = prompt.find(marker)
+        data = json.loads(prompt[index + len(marker):].strip())
+        deps = [item["name"] for item in data["project"].get("dependencies", [])]
+        variant = type(self).plan_variant
+        decision = "go" if variant == "go" else "canary"
+        steps = [
+            f"{variant} 步骤一：冻结窗口并记录锁文件与快照",
+            f"{variant} 步骤二：按依赖分组运行契约测试",
+            f"{variant} 步骤三：提交单组迁移补丁并双版本回归",
+            f"{variant} 步骤四：灰度 5% 观察错误率与延迟",
+            f"{variant} 步骤五：达到阈值立即回滚并保留证据",
+        ]
+        tasks = [
+            {"phase": "freeze", "title": f"{variant} 冻结版本与锁文件"},
+            {"phase": "compat", "title": f"{variant} 建立契约回归用例"},
+            {"phase": "migrate", "title": f"{variant} 提交迁移补丁"},
+            {"phase": "verify", "title": f"{variant} 双版本回归"},
+            {"phase": "rollout", "title": f"{variant} 灰度观察"},
+            {"phase": "rollback", "title": f"{variant} 回滚脚本"},
+        ]
+        compatibility = [
+            {
+                "dependency": name,
+                "verdict": "needs_check",
+                "rationale": f"{variant} 判断：{name} 需先补契约测试再放量",
+            }
+            for name in deps
+        ]
+        return json.dumps(
+            {
+                "summary": f"{variant} 模型计划：先验证再灰度，保留回滚。",
+                "decision": decision,
+                "rationale": f"{variant} 依据：主版本与破坏性标记需要先验证，再决定放量范围。",
+                "steps": steps,
+                "tasks": tasks,
+                "compatibility": compatibility,
+            },
+            ensure_ascii=False,
+        )
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -48,7 +92,22 @@ class ModelHandler(BaseHTTPRequestHandler):
                 pass
             return
         prompt = "\n".join(str(message.get("content", "")) for message in request.get("messages", []))
-        if type(self).observe_mode:
+        if '"capability": "plan"' in prompt:
+            if type(self).plan_invalid:
+                content = json.dumps(
+                    {
+                        "summary": "坏计划",
+                        "decision": "auto",
+                        "rationale": "太短",
+                        "steps": [],
+                        "tasks": [],
+                        "compatibility": [],
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = self._plan_content(prompt)
+        elif type(self).observe_mode:
             if type(self).illegal_tool:
                 content = json.dumps(
                     {"tool": "run_shell", "arguments": {"cmd": "rm -rf /"}, "decision": "越权"},
@@ -142,6 +201,8 @@ class ServerTest(unittest.TestCase):
         ModelHandler.fail = False
         ModelHandler.observe_mode = False
         ModelHandler.illegal_tool = False
+        ModelHandler.plan_invalid = False
+        ModelHandler.plan_variant = "canary"
         ModelHandler.block_event = None
         ModelHandler.entered_event = None
         self.tmp = tempfile.TemporaryDirectory()
@@ -176,7 +237,7 @@ class ServerTest(unittest.TestCase):
         conn.close()
         return status, payload, location
 
-    def _create_project(self):
+    def _create_project(self, seed_plan=True):
         status, _, location = self.request(
             "POST",
             "/projects",
@@ -191,7 +252,12 @@ class ServerTest(unittest.TestCase):
             },
         )
         self.assertEqual(status, 303)
-        self.assertEqual(self.request("POST", f"{location}/plan")[0], 303)
+        if seed_plan:
+            # Fixture plan for capabilities that are not about plan creation;
+            # plan-generation tests exercise the real model-owned entry.
+            project_id = location.rsplit("/", 1)[1]
+            project = server.STORE.get_project(project_id)
+            server.STORE.save_plan(project_id, server.domain.build_plan(project))
         return location
 
     def _configure_byok(self, daily=2, timeout=2, base_url=None, key="sk-test-secret-1234", model_name="synthetic-model"):
@@ -255,13 +321,14 @@ class ServerTest(unittest.TestCase):
         self.assertIn("billing-api", page)
         self.assertIn("生成迁移计划", page)
 
-        status, _, _ = self.request("POST", f"{project_path}/plan")
+        # 未配置模型：正式计划不会由规则生成，也不写任何 AI 运行记录。
+        status, _, location = self.request("POST", f"{project_path}/plan")
         self.assertEqual(status, 303)
-        status, page, _ = self.request("GET", project_path)
-        self.assertIn("迁移计划", page)
-        self.assertIn("迁移任务板", page)
-
-        # 默认未配置模型：核心能力明确不可用，不写任何 AI 运行记录。
+        self.assertIn("model=missing", location)
+        self.assertIsNone(server.STORE.latest_plan(project_id))
+        status, page, _ = self.request("GET", location)
+        self.assertIn("模型任务不可用", page)
+        self.assertIn("还没有模型迁移计划", page)
         status, _, location = self.request("POST", f"{project_path}/ai/judge")
         self.assertEqual(status, 303)
         self.assertIn("model=missing", location)
@@ -271,6 +338,29 @@ class ServerTest(unittest.TestCase):
         status, _, location = self.request("POST", f"{project_path}/observe", {"output": "PASS contract"})
         self.assertIn("model=missing", location)
         self.assertEqual(server.STORE.list_ai_runs(project_id), [])
+
+        # 配置模型后，计划走真实入口：预览 -> 确认 -> 校验 -> 保存正式计划。
+        self.assertEqual(self._configure_byok(daily=6)[0], 303)
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        self.assertIn("?pending=", location)
+        self.assertEqual(ModelHandler.calls, [])
+        status, page, _ = self.request("GET", location)
+        self.assertIn("模型发送确认", page)
+        self.assertIn("计划生成请求", page)
+        pending_id = location.split("?pending=")[1]
+        status, _, location = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        self.assertIn("run=", location)
+        status, page, _ = self.request("GET", project_path)
+        self.assertIn("迁移计划", page)
+        self.assertIn("迁移任务板", page)
+        self.assertIn("BYOK 模型生成", page)
+        plan = server.STORE.latest_plan(project_id)
+        self.assertEqual(plan["version"], 1)
+        self.assertEqual(plan["data"]["meta"]["provider"], "byok")
+        self.assertEqual(plan["data"]["meta"]["model"], "synthetic-model")
+        self.assertTrue(plan["data"]["meta"]["model_driven"])
 
         # 显式“本地演示”只产出标注过的预览，不写计划、不冒充 AI 结果。
         status, _, _ = self.request(
@@ -299,7 +389,158 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn('"product": "Upgrade Path"', payload)
 
-    def test_health_and_help(self):
+    def _generate_model_plan(self, project_path):
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        self.assertIn("?pending=", location)
+        pending_id = location.split("?pending=")[1]
+        status, _, done = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        self.assertIn("run=", done)
+        return pending_id, done
+
+    def test_plan_generation_is_model_driven_and_version_bound(self):
+        self.assertEqual(self._configure_byok(daily=6)[0], 303)
+        project_path = self._create_project(seed_plan=False)
+        project_id = project_path.rsplit("/", 1)[1]
+        status, page, _ = self.request("GET", project_path)
+        self.assertIn("还没有模型迁移计划", page)
+        self.assertIn("生成迁移计划（需模型）", page)
+
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        self.assertIn("?pending=", location)
+        pending_id = location.split("?pending=")[1]
+        pending = server.STORE.get_pending(pending_id)
+        self.assertEqual(pending["capability"], "plan")
+        self.assertEqual(ModelHandler.calls, [])
+        request_digest = pending["request"]["content_digest"]
+        status, page, _ = self.request("GET", location)
+        self.assertIn("计划生成授权", page)
+        self.assertIn("计划生成请求", page)
+
+        status, _, done = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        self.assertIn("run=", done)
+        self.assertEqual(len(ModelHandler.calls), 1)
+        self.assertEqual(ModelHandler.calls[0]["messages"], pending["messages"])
+
+        plan = server.STORE.latest_plan(project_id)
+        self.assertEqual(plan["version"], 1)
+        self.assertEqual(plan["decision"], "canary")
+        meta = plan["data"]["meta"]
+        self.assertEqual(meta["provider"], "byok")
+        self.assertEqual(meta["model"], "synthetic-model")
+        self.assertTrue(meta["model_driven"])
+        self.assertEqual(meta["request_digest"], request_digest)
+        self.assertEqual(len(meta["output_digest"]), 64)
+        self.assertEqual(meta["project_digest"], server.STORE.get_pending(pending_id)["project_digest"])
+        self.assertEqual(plan["data"]["rule_decision"], "block")
+        self.assertTrue(plan["data"]["model_override"])
+        self.assertGreaterEqual(len(plan["data"]["tasks"]), 4)
+        self.assertEqual(
+            {item["dependency"] for item in plan["data"]["compatibility"]},
+            {"sqlalchemy"},
+        )
+
+        runs = server.STORE.list_ai_runs(project_id)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["capability"], "plan")
+        self.assertEqual(runs[0]["provider"], "byok")
+        self.assertTrue(runs[0]["output"]["model_driven"])
+
+        status, page, _ = self.request("GET", project_path)
+        self.assertIn("BYOK 模型生成", page)
+        self.assertIn("兼容性判断", page)
+        status, raw, _ = self.request("GET", f"{project_path}/export")
+        exported = json.loads(raw)
+        self.assertEqual(exported["plan"]["data"]["meta"]["provider"], "byok")
+        self.assertEqual(exported["plan"]["data"]["meta"]["request_digest"], request_digest)
+        self.assertTrue(any(run["capability"] == "plan" for run in exported["ai_runs"]))
+
+    def test_two_valid_plan_outputs_produce_different_plans(self):
+        self.assertEqual(self._configure_byok(daily=8)[0], 303)
+        project_path = self._create_project(seed_plan=False)
+        project_id = project_path.rsplit("/", 1)[1]
+        self._generate_model_plan(project_path)
+        first = server.STORE.latest_plan(project_id)
+        first_steps = list(first["data"]["steps"])
+
+        ModelHandler.plan_variant = "go"
+        self._generate_model_plan(project_path)
+        second = server.STORE.latest_plan(project_id)
+        self.assertEqual(second["version"], 2)
+        self.assertNotEqual(first["decision"], second["decision"])
+        self.assertEqual(second["decision"], "go")
+        self.assertNotEqual(first_steps, second["data"]["steps"])
+        self.assertEqual(len(server.STORE.list_ai_runs(project_id)), 2)
+
+    def test_invalid_plan_output_is_rejected_and_retry_succeeds(self):
+        self.assertEqual(self._configure_byok(daily=6)[0], 303)
+        project_path = self._create_project(seed_plan=False)
+        project_id = project_path.rsplit("/", 1)[1]
+        ModelHandler.plan_invalid = True
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        status, _, done = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        self.assertIn(f"run={pending_id}", done)
+        status, page, _ = self.request("GET", done)
+        self.assertIn("模型计划未通过校验", page)
+        self.assertIsNone(server.STORE.latest_plan(project_id))
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
+
+        ModelHandler.plan_invalid = False
+        self._generate_model_plan(project_path)
+        plan = server.STORE.latest_plan(project_id)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["version"], 1)
+
+    def test_plan_call_failure_is_not_packaged_as_plan_and_draft_is_labelled(self):
+        self.assertEqual(self._configure_byok(daily=6)[0], 303)
+        project_path = self._create_project(seed_plan=False)
+        project_id = project_path.rsplit("/", 1)[1]
+        ModelHandler.fail = True
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        status, _, done = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 303)
+        status, page, _ = self.request("GET", done)
+        self.assertIn("计划生成失败", page)
+        self.assertIn("改用本地规则草稿", page)
+        self.assertIsNone(server.STORE.latest_plan(project_id))
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
+
+        status, _, _ = self.request("POST", f"{project_path}/runs/{pending_id}/fallback")
+        self.assertEqual(status, 303)
+        status, page, _ = self.request("GET", project_path)
+        self.assertIn("迁移计划草稿", page)
+        self.assertIn("本地辅助草稿", page)
+        self.assertIsNone(server.STORE.latest_plan(project_id))
+        runs = server.STORE.list_ai_runs(project_id)
+        self.assertEqual(runs[0]["provider"], "local-draft")
+        self.assertEqual(runs[0]["capability"], "plan")
+        self.assertTrue(runs[0]["output"]["draft"])
+
+    def test_plan_project_change_after_preview_is_refused(self):
+        self.assertEqual(self._configure_byok(daily=6)[0], 303)
+        project_path = self._create_project(seed_plan=False)
+        project_id = project_path.rsplit("/", 1)[1]
+        status, _, location = self.request("POST", f"{project_path}/plan")
+        self.assertEqual(status, 303)
+        pending_id = location.split("?pending=")[1]
+        project = server.STORE.get_project(project_id)
+        project["notes"] = "预览后修改的项目备注"
+        server.STORE.update_project(project_id, project)
+        status, page, _ = self.request("POST", f"{project_path}/runs/{pending_id}/confirm")
+        self.assertEqual(status, 400)
+        self.assertIn("项目已更新", page)
+        self.assertEqual(ModelHandler.calls, [])
+        self.assertIsNone(server.STORE.latest_plan(project_id))
+
+    def test_health_settings_and_help_pages(self):
         status, payload, _ = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
         self.assertIn('"ok": true', payload)

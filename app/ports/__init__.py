@@ -115,6 +115,46 @@ class StorePort(Protocol):
 
     def cancel_pending(self, run_id: str, project_id: str) -> bool: ...
 
+    def create_plan_pending(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        messages: list[dict[str, str]],
+        preview: str,
+        request_json: dict[str, Any],
+        *,
+        provider: str,
+        model: str,
+        daily_limit: int,
+        project_snapshot: dict[str, Any],
+        project_digest: str,
+    ) -> dict[str, Any]: ...
+
+    def commit_plan_pending(
+        self,
+        run_id: str,
+        project_id: str,
+        claim_token: str,
+        plan: dict[str, Any],
+        output: dict[str, Any],
+        *,
+        provider: str,
+        model: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]: ...
+
+    def finalize_plan_draft(
+        self,
+        run_id: str,
+        project_id: str,
+        output: dict[str, Any],
+        *,
+        provider: str = "local-draft",
+        allowed_statuses: tuple[str, ...] = ("failed", "expired"),
+    ) -> bool: ...
+
     def get_ai_run(self, rid: str) -> dict[str, Any] | None: ...
 
     def list_ai_runs(self, project_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]: ...

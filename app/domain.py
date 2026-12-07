@@ -6,11 +6,13 @@ local rules remain the deterministic fallback and BYOK is opt-in.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
 TITLE = "Upgrade Path"
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 TAGLINE = "把依赖升级拆成可执行迁移路径，并给出兼容性风险、阻断项与回退边界。"
 
 PHASES = [
@@ -23,6 +25,24 @@ PHASES = [
 ]
 
 RISK_LEVELS = ("low", "medium", "high")
+PLAN_DECISIONS = ("go", "canary", "block")
+COMPAT_VERDICTS = ("compatible", "needs_check", "incompatible")
+PHASE_KEYS = {key for key, _ in PHASES}
+
+
+def _sha256(value: object) -> str:
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _bounded_text(value: Any, field: str, low: int, high: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"模型计划的 {field} 必须是字符串")  # noqa: TRY004
+    text = value.strip()
+    if not low <= len(text) <= high:
+        raise ValueError(f"模型计划的 {field} 长度必须在 {low}–{high} 字之间")
+    return text
+
 
 
 def _parse_version(value: str) -> tuple[int, int, int]:
@@ -218,6 +238,14 @@ def risk_assessment(project: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_plan(project: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic rule draft.
+
+    This is never the formal migration plan of the product path: the real
+    ``POST /projects/{id}/plan`` asks the configured model for the decision,
+    steps, task board and compatibility verdicts, validates them and only then
+    saves a model plan.  This function remains for the explicit local-draft
+    fallback, the CLI demo and unit fixtures, and is labelled as a draft.
+    """
     assessment = risk_assessment(project)
     dependencies = project.get("dependencies", [])
     tasks: list[dict[str, Any]] = []
@@ -289,11 +317,134 @@ def build_plan(project: dict[str, Any]) -> dict[str, Any]:
         "score": assessment["score"],
         "risk": assessment["risk"],
         "decision": assessment["decision"],
+        "rule_decision": assessment["decision"],
+        "decision_source": "rules",
+        "model_override": False,
         "findings": assessment["findings"],
         "phases": [{"key": key, "label": label} for key, label in PHASES],
         "steps": steps,
         "tasks": tasks,
         "verification": {"status": "not_run", "passed": 0, "failed": 0, "notes": []},
+        "kind": "local-draft",
+        "draft": True,
+        "notice": "确定性规则草稿：不是模型生成的正式计划，仅供人工参考，也不代表模型决策。",
+        "meta": {
+            "provider": "local-draft",
+            "model_driven": False,
+            "prompt_version": "",
+            "validator": "rules",
+        },
+    }
+
+
+def validate_model_plan(
+    project: dict[str, Any],
+    payload: Any,
+    *,
+    model: str,
+    request_digest: str,
+    output_digest: str,
+) -> dict[str, Any]:
+    """Validate a model-proposed core plan and assemble the saved plan.
+
+    The deterministic risk score and findings stay in ``risk_assessment``: they
+    are factual calculations over the dependency list.  The migration decision,
+    ordered steps, task board and per-dependency compatibility verdicts must
+    come from the model and pass strict structure/enumeration checks.  Anything
+    invalid is rejected before a plan row is written.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("模型计划必须是 JSON 对象")  # noqa: TRY004
+    summary = _bounded_text(payload.get("summary"), "summary", 10, 600)
+    rationale = _bounded_text(payload.get("rationale"), "rationale", 10, 600)
+    decision = str(payload.get("decision", "")).strip()
+    if decision not in PLAN_DECISIONS:
+        raise ValueError("模型计划的 decision 必须是 go、canary 或 block")
+
+    steps_raw = payload.get("steps")
+    if not isinstance(steps_raw, list) or not 3 <= len(steps_raw) <= 8:
+        raise ValueError("模型计划的 steps 必须是 3–8 条字符串")
+    steps: list[str] = []
+    for index, item in enumerate(steps_raw, 1):
+        steps.append(_bounded_text(item, f"steps[{index}]", 5, 300))
+
+    tasks_raw = payload.get("tasks")
+    if not isinstance(tasks_raw, list) or not 4 <= len(tasks_raw) <= 24:
+        raise ValueError("模型计划的 tasks 必须是 4–24 个任务")
+    tasks: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    for index, item in enumerate(tasks_raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"模型计划的 tasks[{index}] 必须是对象")  # noqa: TRY004
+        phase = str(item.get("phase", "")).strip()
+        if phase not in PHASE_KEYS:
+            raise ValueError(f"模型计划的 tasks[{index}].phase 不是已登记阶段")
+        title = _bounded_text(item.get("title"), f"tasks[{index}].title", 5, 200)
+        if title in seen_titles:
+            raise ValueError(f"模型计划的任务标题重复：{title}")
+        seen_titles.add(title)
+        tasks.append({"phase": phase, "title": title, "status": "pending", "evidence": ""})
+
+    dependencies = project.get("dependencies", [])
+    known = {dep["name"] for dep in dependencies}
+    compatibility_raw = payload.get("compatibility", [])
+    if not isinstance(compatibility_raw, list):
+        raise ValueError("模型计划的 compatibility 必须是数组")  # noqa: TRY004
+    compatibility: list[dict[str, str]] = []
+    seen_deps: set[str] = set()
+    for index, item in enumerate(compatibility_raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"模型计划的 compatibility[{index}] 必须是对象")  # noqa: TRY004
+        name = str(item.get("dependency", "")).strip()
+        if name not in known:
+            raise ValueError(f"模型计划引用了未登记的依赖：{name or '（空）'}")
+        if name in seen_deps:
+            raise ValueError(f"模型计划重复判断依赖：{name}")
+        seen_deps.add(name)
+        verdict = str(item.get("verdict", "")).strip()
+        if verdict not in COMPAT_VERDICTS:
+            raise ValueError(f"模型计划对 {name} 的 verdict 不是 compatible/needs_check/incompatible")
+        compatibility.append(
+            {
+                "dependency": name,
+                "verdict": verdict,
+                "rationale": _bounded_text(item.get("rationale"), f"compatibility[{index}].rationale", 5, 300),
+            }
+        )
+    if known - seen_deps:
+        missing = "、".join(sorted(known - seen_deps))
+        raise ValueError(f"模型计划缺少依赖兼容性判断：{missing}")
+    if not known and compatibility:
+        raise ValueError("项目没有依赖时模型不应虚构兼容性对象")
+
+    assessment = risk_assessment(project)
+    return {
+        "summary": summary,
+        "score": assessment["score"],
+        "risk": assessment["risk"],
+        "decision": decision,
+        "rule_decision": assessment["decision"],
+        "decision_source": "model",
+        "model_override": decision != assessment["decision"],
+        "rationale": rationale,
+        "findings": assessment["findings"],
+        "phases": [{"key": key, "label": label} for key, label in PHASES],
+        "steps": steps,
+        "tasks": tasks,
+        "compatibility": compatibility,
+        "verification": {"status": "not_run", "passed": 0, "failed": 0, "notes": []},
+        "kind": "model-plan",
+        "draft": False,
+        "meta": {
+            "provider": "byok",
+            "model": model,
+            "model_driven": True,
+            "prompt_version": "plan-v1",
+            "validator": "strict-v1",
+            "request_digest": request_digest,
+            "output_digest": output_digest,
+            "project_digest": _sha256(project),
+        },
     }
 
 

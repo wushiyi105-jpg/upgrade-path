@@ -32,7 +32,43 @@ class StubModel(BaseHTTPRequestHandler):
         request = json.loads(raw_body)
         messages = request.get("messages") or []
         prompt = "\n".join(str(message.get("content", "")) for message in messages)
-        if '"capability": "observe"' in prompt:
+        if '"capability": "plan"' in prompt:
+            marker = "输入 JSON："
+            index = prompt.find(marker)
+            context = json.loads(prompt[index + len(marker):].strip())
+            deps = [item["name"] for item in context["project"].get("dependencies", [])]
+            content = json.dumps(
+                {
+                    "summary": "合成端点计划：先验证主版本与破坏性变更，再灰度放量。",
+                    "decision": "canary",
+                    "rationale": "主版本跳跃与破坏性标记需要先完成契约验证，再小范围灰度。",
+                    "steps": [
+                        "冻结发布窗口并记录锁文件与快照",
+                        "按依赖分组执行契约与回归测试",
+                        "提交单组迁移补丁并双版本验证",
+                        "灰度 5% 观察错误率与 P95 延迟",
+                        "达到阈值立即回滚并保留证据",
+                    ],
+                    "tasks": [
+                        {"phase": "freeze", "title": "冻结版本与锁文件"},
+                        {"phase": "compat", "title": "建立契约回归用例"},
+                        {"phase": "migrate", "title": "提交迁移补丁"},
+                        {"phase": "verify", "title": "执行双版本回归"},
+                        {"phase": "rollout", "title": "灰度观察错误率"},
+                        {"phase": "rollback", "title": "准备回滚脚本"},
+                    ],
+                    "compatibility": [
+                        {
+                            "dependency": name,
+                            "verdict": "needs_check",
+                            "rationale": f"{name} 需先补契约测试再放量",
+                        }
+                        for name in deps
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        elif '"capability": "observe"' in prompt:
             if '"step": 1, "max_steps": 3' in prompt:
                 content = json.dumps(
                     {
@@ -209,7 +245,6 @@ def main() -> None:
         },
     )
     project_id = project_path.rsplit("/", 1)[1]
-    post(port, f"{project_path}/plan", {})
     post(
         port,
         "/settings",
@@ -224,6 +259,9 @@ def main() -> None:
             "note": "CI 合成端点，仅用于 UI 证据",
         },
     )
+    plan_location = post(port, f"{project_path}/plan", {})
+    plan_pending = parse_qs(urlparse(plan_location).query)["pending"][0]
+    post(port, f"{project_path}/runs/{plan_pending}/confirm", {})
 
     first = post(port, f"{project_path}/ai/judge", {})
     first_pending = parse_qs(urlparse(first).query)["pending"][0]

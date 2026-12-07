@@ -66,6 +66,11 @@ def preview_trust_error(pending: dict[str, Any]) -> str:
             return "旧版待确认记录缺少完整发送摘要，已安全失效；请重新预览"
         if str(request.get("project_digest") or "") != project_digest:
             return "旧版待确认记录缺少完整项目绑定，已安全失效；请重新预览"
+        # A plan-generation request has no plan yet.  Its authorization is bound
+        # to the project snapshot and the exact prompt; the plan row is created
+        # only after the model output passes validation.
+        if str(pending.get("capability") or "") == "plan":
+            return ""
         plan = pending.get("plan_snapshot")
         if not isinstance(plan, dict) or not plan:
             return "旧版待确认记录缺少可信计划快照，已安全失效；请重新预览"
@@ -593,6 +598,85 @@ class Store:
             )
         return self.get_pending(run_id, project_id)  # type: ignore[return-value]
 
+    def create_plan_pending(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        messages: list[dict[str, str]],
+        preview: str,
+        request_json: dict[str, Any],
+        *,
+        provider: str,
+        model: str,
+        daily_limit: int,
+        project_snapshot: dict[str, Any],
+        project_digest: str,
+    ) -> dict[str, Any]:
+        """Create an authorization row for model plan generation.
+
+        There is no plan row yet: the row is bound to the exact project snapshot
+        and prompt.  A plan is written only when the confirmed model output
+        passes ``domain.validate_model_plan`` in the same transaction.
+        """
+        run_id = _id()
+        now = _now()
+        if not isinstance(project_snapshot, dict) or not project_snapshot:
+            raise ValueError("项目快照不能为空")
+        computed_digest = plan_digest(project_snapshot)
+        if project_digest and project_digest != computed_digest:
+            raise ValueError("项目快照与摘要不一致")
+        request_payload = dict(request_json)
+        content_digest = messages_digest(messages)
+        if request_payload.get("content_digest") not in (None, "", content_digest):
+            raise ValueError("发送消息与摘要不一致")
+        if request_payload.get("project_digest") not in (None, "", computed_digest):
+            raise ValueError("项目快照与请求摘要不一致")
+        request_payload.update(
+            {
+                "content_digest": content_digest,
+                "project_digest": computed_digest,
+                "capability": "plan",
+                "plan_version": 0,
+                "plan_digest": "",
+                "observe_step": 1,
+                "max_model_steps": 1,
+            }
+        )
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._attempts_today(conn) >= daily_limit:
+                raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
+            conn.execute(
+                "INSERT INTO pending_runs (id,project_id,plan_id,capability,payload,messages,preview,request_json,plan_version,plan_digest,plan_snapshot,project_snapshot,project_digest,observe_step,preview_schema,trace_json,remote_calls,provider,model,status,error,created_at,expires_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    project_id,
+                    "",
+                    "plan",
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(messages, ensure_ascii=False),
+                    preview,
+                    json.dumps(request_payload, ensure_ascii=False),
+                    0,
+                    "",
+                    "{}",
+                    json.dumps(project_snapshot, ensure_ascii=False),
+                    computed_digest,
+                    1,
+                    PREVIEW_SCHEMA,
+                    "[]",
+                    0,
+                    provider,
+                    model,
+                    "pending",
+                    "",
+                    now,
+                    _later(10),
+                ),
+            )
+        return self.get_pending(run_id, project_id)  # type: ignore[return-value]
+
     def get_pending(self, run_id: str, project_id: str | None = None) -> dict[str, Any] | None:
         self._recover_pending()
         with self._db() as conn:
@@ -663,18 +747,6 @@ class Store:
                 refuse("API Key 已变更，未发送；请重新预览，或回退本地能力")
             if int(request.get("config_generation", -1)) != generation:
                 refuse("模型配置已更新，未发送；请重新预览，或回退本地能力")
-            plan_row = conn.execute(
-                "SELECT version,data FROM plans WHERE id=?", (row["plan_id"],)
-            ).fetchone()
-            if not plan_row:
-                refuse("计划已不存在，未发送；请重新生成计划")
-            expected_version = int(row["plan_version"] or request.get("plan_version", 0))
-            expected_digest = str(row["plan_digest"] or request.get("plan_digest", ""))
-            current_digest = plan_digest(json.loads(plan_row["data"]))
-            if int(plan_row["version"]) != expected_version or current_digest != expected_digest:
-                refuse(
-                    "计划已更新，旧预览未发送；请重新预览，系统已保留当前计划"
-                )
             expected_project_digest = str(row["project_digest"] or "")
             if not expected_project_digest:
                 refuse("项目摘要缺失，未发送；请重新预览，系统已保留当前项目")
@@ -687,6 +759,23 @@ class Store:
                 refuse(
                     "项目已更新，旧预览未发送；请重新预览，系统已保留当前项目"
                 )
+            if str(row["capability"] or "") == "plan":
+                # Plan generation is bound to the project snapshot and prompt
+                # only; there is no plan row to compare yet.
+                pass
+            else:
+                plan_row = conn.execute(
+                    "SELECT version,data FROM plans WHERE id=?", (row["plan_id"],)
+                ).fetchone()
+                if not plan_row:
+                    refuse("计划已不存在，未发送；请重新生成计划")
+                expected_version = int(row["plan_version"] or request.get("plan_version", 0))
+                expected_digest = str(row["plan_digest"] or request.get("plan_digest", ""))
+                current_digest = plan_digest(json.loads(plan_row["data"]))
+                if int(plan_row["version"]) != expected_version or current_digest != expected_digest:
+                    refuse(
+                        "计划已更新，旧预览未发送；请重新预览，系统已保留当前计划"
+                    )
             daily_limit = int(settings.get("daily_run_limit", 20))
             if self._attempts_today(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
@@ -896,6 +985,136 @@ class Store:
             if cursor.rowcount != 1:
                 raise RuntimeError("发送状态在写入结果时发生变化")
         return True
+
+    def commit_plan_pending(
+        self,
+        run_id: str,
+        project_id: str,
+        claim_token: str,
+        plan: dict[str, Any],
+        output: dict[str, Any],
+        *,
+        provider: str,
+        model: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> dict[str, Any]:
+        """Validate-bound plan commit: project check, plan insert and audit in one transaction."""
+        now = _now()
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM pending_runs WHERE id=? AND project_id=?", (run_id, project_id)
+            ).fetchone()
+            if not row or row["status"] != "running" or str(row["claim_token"]) != claim_token:
+                return {"ok": False, "error": "发送状态已变化，计划未写入；当前计划已保留", "plan_version": 0}
+            project_row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not project_row:
+                return {"ok": False, "error": "项目已不存在，计划未写入", "plan_version": 0}
+            if plan_digest(self._project(project_row)) != str(row["project_digest"] or ""):
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=?"
+                    " WHERE id=? AND status='running' AND claim_token=?",
+                    ("项目已更新，模型计划未写入；当前计划已保留，请重新生成", now, run_id, claim_token),
+                )
+                return {"ok": False, "error": "项目已更新，模型计划未写入；当前计划已保留，请重新生成", "plan_version": 0}
+            request = json.loads(row["request_json"])
+            if messages_digest(json.loads(row["messages"])) != request.get("content_digest"):
+                return {"ok": False, "error": "发送内容摘要不一致，计划未写入", "plan_version": 0}
+            max_row = conn.execute(
+                "SELECT MAX(version) AS v FROM plans WHERE project_id=?", (project_id,)
+            ).fetchone()
+            next_version = int(max_row["v"] or 0) + 1
+            plan_id = _id()
+            conn.execute(
+                "INSERT INTO plans (id,project_id,score,decision,summary,data,version,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    plan_id,
+                    project_id,
+                    int(plan.get("score", 0)),
+                    plan.get("decision", "canary"),
+                    plan.get("summary", ""),
+                    json.dumps(plan, ensure_ascii=False),
+                    next_version,
+                    now,
+                    now,
+                ),
+            )
+            rid = _id()
+            conn.execute(
+                "INSERT INTO ai_runs (id,project_id,plan_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    project_id,
+                    plan_id,
+                    "plan",
+                    json.dumps({"project_id": project_id}, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    provider,
+                    model,
+                    max(0, int(latency_ms)),
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    now,
+                ),
+            )
+            cursor = conn.execute(
+                "UPDATE pending_runs SET status='completed', error='', finished_at=?"
+                " WHERE id=? AND status='running' AND claim_token=?",
+                (now, run_id, claim_token),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("发送状态在写入计划时发生变化")
+            conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project_id))
+        return {"ok": True, "error": "", "plan_version": next_version, "plan_id": plan_id}
+
+    def finalize_plan_draft(
+        self,
+        run_id: str,
+        project_id: str,
+        output: dict[str, Any],
+        *,
+        provider: str = "local-draft",
+        allowed_statuses: tuple[str, ...] = ("failed", "expired"),
+    ) -> bool:
+        """Record an explicitly labelled rule draft; never write a plan row."""
+        now = _now()
+        placeholders = ",".join("?" for _ in allowed_statuses)
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status FROM pending_runs WHERE id=? AND project_id=?", (run_id, project_id)
+            ).fetchone()
+            if not row or row["status"] not in allowed_statuses:
+                return False
+            rid = _id()
+            conn.execute(
+                "INSERT INTO ai_runs (id,project_id,plan_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    project_id,
+                    None,
+                    "plan",
+                    json.dumps({"project_id": project_id, "draft": True}, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    provider,
+                    "",
+                    0,
+                    0,
+                    0,
+                    now,
+                ),
+            )
+            cursor = conn.execute(
+                f"UPDATE pending_runs SET status='completed', error='', finished_at=?"
+                f" WHERE id=? AND status IN ({placeholders})",
+                (now, run_id, *allowed_statuses),
+            )
+            return cursor.rowcount == 1
 
     def fail_pending(self, run_id: str, error: str, *, claim_token: str = "") -> bool:
         with self._db() as conn:

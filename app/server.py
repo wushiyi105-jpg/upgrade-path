@@ -77,6 +77,41 @@ def _create_byok_pending(
     )
 
 
+def _create_plan_pending(project: dict) -> dict | None:
+    """Preview the exact prompt that asks the model for the core plan."""
+    settings = STORE.get_settings()
+    if settings.get("provider_mode") != "byok":
+        return None
+    api_key = STORE.get_api_key()
+    assessment = domain.risk_assessment(project)
+    messages = ai.build_plan_messages(project, assessment)
+    preview = ai.preview_messages(messages)
+    request_json = _byok_binding(settings, messages, api_key)
+    project_snapshot = json.loads(json.dumps(project, ensure_ascii=False))
+    project_digest = plan_digest(project_snapshot)
+    request_json.update(
+        {
+            "capability": "plan",
+            "plan_version": 0,
+            "plan_digest": "",
+            "observe_step": 1,
+            "max_model_steps": 1,
+        }
+    )
+    return STORE.create_plan_pending(
+        project["id"],
+        {},
+        messages,
+        preview,
+        request_json,
+        provider="byok",
+        model=str(settings["model_name"]),
+        daily_limit=int(settings["daily_run_limit"]),
+        project_snapshot=project_snapshot,
+        project_digest=project_digest,
+    )
+
+
 def esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
@@ -161,7 +196,7 @@ def layout(title: str, body: str, active: str = "") -> str:
 .grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}} .two{{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.65fr);gap:16px}}
 .metric{{font-size:28px;font-weight:750;margin:2px 0}} .metric-label{{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}}
 .badge{{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:650;background:#eef2f6;color:#344054}} .badge.red{{background:#fee4e2;color:var(--red)}} .badge.amber{{background:#fef0c7;color:var(--amber)}} .badge.green{{background:#dcfae6;color:var(--green)}} .badge.blue{{background:#e0eaff;color:#175cd3}}
-table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}} th{{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}} tr:last-child td{{border-bottom:0}}
+table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere;word-break:break-word}} th{{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}} tr:last-child td{{border-bottom:0}}
 a{{color:var(--brand)}} .button,button{{display:inline-block;background:var(--brand);color:#fff;border:0;border-radius:9px;padding:10px 14px;font:inherit;font-weight:650;cursor:pointer;text-decoration:none}} button.secondary,.button.secondary{{background:#475467}} button.ghost{{background:#fff;color:var(--ink);border:1px solid var(--line)}} button.danger{{background:var(--red)}}
 form.inline{{display:inline}} label{{display:block;margin:12px 0 6px;font-weight:650;font-size:13px}} input,textarea,select{{width:100%;box-sizing:border-box;padding:10px 11px;border:1px solid #cfd4dc;border-radius:9px;font:inherit;background:#fff}} textarea{{min-height:92px;resize:vertical}}
 .row{{display:grid;grid-template-columns:1fr 1fr;gap:14px}} .actions{{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}} .empty{{padding:28px;text-align:center;color:var(--muted);border:1px dashed #cfd4dc;border-radius:12px;background:#fcfcfd}}
@@ -239,13 +274,14 @@ def pending_block(project: dict, pending: dict) -> str:
     status = pending["status"]
     tone = {"pending": "amber", "running": "blue", "failed": "red", "completed": "green", "cancelled": "slate", "expired": "slate"}.get(status, "slate")
     is_observe = pending["capability"] == "observe"
+    is_plan = pending["capability"] == "plan"
     request = pending.get("request", {})
     step = int(request.get("observe_step", pending.get("observe_step", 1)) or 1)
     max_steps = int(request.get("max_model_steps", 1) or 1)
     status_label = {
-        "pending": f"待确认第 {step} 步" if is_observe else "待确认发送",
-        "running": f"正在调用第 {step} 步" if is_observe else "正在调用",
-        "failed": "调用失败",
+        "pending": "待确认生成计划" if is_plan else (f"待确认第 {step} 步" if is_observe else "待确认发送"),
+        "running": "正在生成计划" if is_plan else (f"正在调用第 {step} 步" if is_observe else "正在调用"),
+        "failed": "计划生成失败" if is_plan else "调用失败",
         "completed": "已完成",
         "cancelled": "已取消",
         "expired": "确认已过期",
@@ -269,9 +305,13 @@ def pending_block(project: dict, pending: dict) -> str:
     actions = ""
     if status == "pending":
         confirm_label = (
-            f"确认发送第 {step} 步到 {pending.get('model', '模型')}"
-            if is_observe
-            else f"确认发送到 {pending.get('model', '模型')}"
+            f"确认发送计划生成请求到 {pending.get('model', '模型')}"
+            if is_plan
+            else (
+                f"确认发送第 {step} 步到 {pending.get('model', '模型')}"
+                if is_observe
+                else f"确认发送到 {pending.get('model', '模型')}"
+            )
         )
         actions = (
             f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/confirm" style="display:inline">'
@@ -280,12 +320,28 @@ def pending_block(project: dict, pending: dict) -> str:
             '<button class="ghost" type="submit">取消，不发送后续步骤</button></form>'
         )
     elif status in {"failed", "expired"}:
+        fallback_label = (
+            "改用本地规则草稿（非模型计划，不写计划）"
+            if is_plan
+            else "改用本地辅助草稿（非模型结果）"
+        )
+        fallback_note = (
+            "不重试远端、不重复计费；规则草稿只作为运行记录，不会生成或覆盖迁移计划"
+            if is_plan
+            else "不重试远端、不重复计费；草稿仅供人工参考，不写计划"
+        )
         actions = (
             f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/fallback" style="display:inline">'
-            '<button class="secondary" type="submit">改用本地辅助草稿（非模型结果）</button></form>'
-            '<span class="muted" style="margin-left:10px">不重试远端、不重复计费；草稿仅供人工参考，不写计划</span>'
+            f'<button class="secondary" type="submit">{esc(fallback_label)}</button></form>'
+            f'<span class="muted" style="margin-left:10px">{esc(fallback_note)}</span>'
         )
     step_note = ""
+    if is_plan:
+        step_note = (
+            '<p class="muted">这是计划生成请求的发送确认：确认后只发送下方预览；'
+            '模型输出必须通过结构与枚举校验、依赖一致性检查和项目绑定后才会保存为正式计划。'
+            '校验失败或调用失败不会写入任何计划，可重新发起或改用明确标注的本地规则草稿。</p>'
+        )
     if is_observe:
         step_note = (
             f'<p class="muted">逐步发送：当前第 {esc(step)}/{esc(max_steps)} 步。首次预览只授权第 1 步；'
@@ -295,7 +351,7 @@ def pending_block(project: dict, pending: dict) -> str:
             step_note += '<p class="muted">下面显示的是第 ' + esc(step) + ' 步实际请求，包含上一步已登记只读工具的真实返回。</p>'
     return f'''<div class="card"><h2>模型发送确认</h2>
 <p>{_badge(status_label, tone)} 能力：{esc(pending["capability"])} · 端点：<code>{esc(request.get("endpoint", ""))}</code> · 模型：<b>{esc(pending.get("model", ""))}</b></p>
-<p class="muted">计划 v{esc(plan_version)} · 计划 SHA-256 <code>{esc(plan_sha)}</code> · 项目 SHA-256 <code>{esc(project_sha)}</code>{f' · 最多 {esc(max_steps)} 步，每步单独确认' if is_observe else ''}；计划或项目在预览后变化时旧结果会被拒绝，当前计划保留。</p>
+<p class="muted">{'计划生成授权' if is_plan else f'计划 v{esc(plan_version)}'} · {'绑定项目 SHA-256' if is_plan else '计划 SHA-256'} <code>{esc(project_sha if is_plan else plan_sha)}</code>{'' if is_plan else f' · 项目 SHA-256 <code>{esc(project_sha)}</code>'}{f' · 最多 {esc(max_steps)} 步，每步单独确认' if is_observe else ''}；{'项目在预览后变化时旧申请失效，当前计划保留。' if is_plan else '计划或项目在预览后变化时旧结果会被拒绝，当前计划保留。'}</p>
 {step_note}{trace_html}
 <p class="muted">预计输入 {esc(request.get("estimated_input_tokens", 0))} tokens · 输出上限 {esc(request.get("max_output_tokens", 0))} tokens · 超时 {esc(request.get("timeout_seconds", 0))} 秒 · 配置代 {esc(request.get("config_generation", "—"))} · 只发送下方预览，不发送 API Key 给页面。</p>
 {error}
@@ -310,6 +366,7 @@ def project_page(
     runs: list[dict],
     ai_result: dict | None = None,
     pending: dict | None = None,
+    model_notice: str = "",
 ) -> str:
     dependencies = project.get("dependencies", [])
     settings = STORE.get_settings() if STORE else {}
@@ -318,7 +375,7 @@ def project_page(
         model_card = (
             f'<div class="card"><h2>模型就绪</h2><p>{_badge("BYOK 模型", "green")} '
             f'<b>{esc(settings.get("model_name", ""))}</b> · <code>{esc(settings.get("base_url", ""))}</code></p>'
-            '<p class="muted">判断、解释、生成与工具观察由该模型完成；每次发送前仍需核对范围并确认。</p></div>'
+            '<p class="muted">迁移计划与判断、解释、生成、工具观察都由该模型完成；每次发送前仍需核对范围并确认。</p></div>'
         )
     else:
         model_card = (
@@ -333,9 +390,40 @@ def project_page(
         f'<td>{_badge("已标记破坏性" if d.get("breaking") else "未标记", "red" if d.get("breaking") else "slate")}</td></tr>'
         for d in dependencies
     ) or '<tr><td colspan="4" class="muted">没有依赖对象；计划会提示补充。</td></tr>'
+    notice_html = (
+        f'<div class="card"><div class="error">{esc(model_notice)}</div></div>'
+        if model_notice
+        else ""
+    )
     if plan_row:
         plan = plan_row["data"]
         progress = domain.task_progress(plan)
+        meta = plan.get("meta", {})
+        if meta.get("provider") == "byok":
+            meta_line = (
+                f'<p>{_badge("BYOK 模型生成", "green")} 模型 <b>{esc(meta.get("model", ""))}</b> · 计划 v{esc(plan_row["version"])} · '
+                f'请求 <code>{esc(str(meta.get("request_digest", ""))[:16])}…</code> · '
+                f'输出 <code>{esc(str(meta.get("output_digest", ""))[:16])}…</code> · '
+                f'项目 <code>{esc(str(meta.get("project_digest", ""))[:16])}…</code> · 校验 {esc(meta.get("validator", ""))}</p>'
+                f'<p class="muted">规则建议 {esc(plan.get("rule_decision", ""))} · 模型决策 {esc(plan.get("decision", ""))}'
+                f'{("（模型覆盖规则建议）" if plan.get("model_override") else "")} · 决策依据：{esc(plan.get("rationale", ""))}</p>'
+            )
+        else:
+            meta_line = (
+                f'<p>{_provider_badge(str(meta.get("provider", "local-draft")))} '
+                '<span class="muted">这是规则草稿，不是模型计划；正式计划需配置模型后重新生成。</span></p>'
+            )
+        compat_html = "".join(
+            f'<tr><td><b>{esc(item.get("dependency", ""))}</b></td>'
+            f'<td>{_badge(item.get("verdict", ""), "green" if item.get("verdict") == "compatible" else "red" if item.get("verdict") == "incompatible" else "amber")}</td>'
+            f'<td>{esc(item.get("rationale", ""))}</td></tr>'
+            for item in plan.get("compatibility", [])
+        )
+        compat_block = (
+            f'<h3>兼容性判断</h3><table><thead><tr><th>依赖</th><th>结论</th><th>依据</th></tr></thead><tbody>{compat_html}</tbody></table>'
+            if compat_html
+            else ""
+        )
         findings = "".join(
             f'<li><b>{esc(item["dependency"])}</b> <span class="badge {"red" if item["level"] == "high" else "amber"}">{esc(item["level"])}</span><br>{esc(item["message"])}</li>'
             for item in plan.get("findings", [])
@@ -365,13 +453,20 @@ def project_page(
         )
         plan_html = f'''<div class="card"><div style="display:flex;justify-content:space-between;gap:14px;align-items:flex-start">
 <div><h2>迁移计划</h2><p class="muted">{esc(plan.get("summary", ""))}</p></div><div>{_badge(plan.get("decision", "canary"), _risk_tone(plan.get("risk", "medium")))}</div></div>
+{meta_line}
 <div class="riskbar"><span style="width:{min(100, int(plan.get("score", 0)))}%"></span></div>
 <div style="display:flex;justify-content:space-between"><span class="muted">风险 {int(plan.get("score", 0))}/100</span><span class="muted">任务 {progress["done"]}/{progress["total"]} 完成 · {progress["blocked"]} 阻断</span></div>
 <div class="two"><div><h3>风险证据</h3><ul>{findings}</ul><h3>执行步骤</h3><ol>{"".join(f"<li>{esc(s)}</li>" for s in plan.get("steps", []))}</ol></div>
-<div><h3>验证状态</h3><p>{esc(verification_text)}</p><p class="muted">工具观察只记录粘贴的输出，不自动执行命令。</p></div></div></div>
+<div><h3>验证状态</h3><p>{esc(verification_text)}</p><p class="muted">工具观察只记录粘贴的输出，不自动执行命令。</p></div></div>{compat_block}</div>
 <div class="card"><h2>迁移任务板</h2>{task_html or '<div class="empty">还没有任务</div>'}</div>'''
     else:
-        plan_html = '<div class="card empty"><b>还没有迁移计划</b><p>根据依赖列表生成风险判断、执行步骤和任务板。</p><form method="post" action="/projects/' + esc(project["id"]) + '/plan"><button type="submit">生成迁移计划</button></form></div>'
+        plan_html = (
+            '<div class="card empty"><b>还没有模型迁移计划</b>'
+            '<p>正式迁移计划必须由已配置模型生成：决策、步骤、任务板与逐依赖兼容性判断来自模型输出；'
+            '系统只用规则计算风险分、风险等级与证据，未配置模型时不会用规则草稿替代正式计划。</p>'
+            '<form method="post" action="/projects/' + esc(project["id"]) + '/plan"><button type="submit">生成迁移计划（需模型）</button></form>'
+            '<p class="muted">点击后先展示完整发送范围与绑定摘要，确认后才调用模型；校验失败不会写入计划。</p></div>'
+        )
     run_items = "".join(
         f'<li><b>{esc(r["output"].get("title", r["capability"]))}</b> {_provider_badge(r.get("provider", "local"))} · {esc(_fmt_date(r["created_at"]))}'
         f'<br><span class="muted">{esc(r["output"].get("summary", ""))}</span></li>'
@@ -396,8 +491,9 @@ def project_page(
 <div><div class="muted"><a href="/">← 项目台</a> / {esc(project["repo"] or "本地项目")}</div><h2 style="font-size:24px;margin:8px 0 4px">{esc(project["name"])}</h2>
 <p class="muted">{esc(project["current_version"])} → {esc(project["target_version"])} · {esc(project["package_manager"])} · 更新于 {esc(_fmt_date(project["updated_at"]))}</p></div>
 <div class="actions"><a class="button ghost" href="/projects/{esc(project["id"])}/export">导出 JSON</a>
-<form method="post" action="/projects/{esc(project["id"])}/plan"><button type="submit">{"重新生成计划" if plan_row else "生成迁移计划"}</button></form></div></div>
+<form method="post" action="/projects/{esc(project["id"])}/plan"><button type="submit">{"重新生成计划（需模型）" if plan_row else "生成迁移计划（需模型）"}</button></form></div></div>
 {f'<p>{esc(project["notes"])}</p>' if project.get("notes") else ""}</div>
+{notice_html}
 {model_card}
 <div class="two"><div class="card"><h2>依赖与 API 变更</h2><table><thead><tr><th>对象</th><th>版本</th><th>类型</th><th>破坏性</th></tr></thead><tbody>{dep_rows}</tbody></table></div>
 <div class="card"><h2>能力工作台</h2><div class="ai-grid">
@@ -460,9 +556,9 @@ def settings_page(settings: dict, saved: bool = False, notice: str = "", notice_
 def help_page() -> str:
     return layout(
         "使用说明",
-        '''<div class="card"><h2>一条主流程</h2><ol><li>新建项目，填写版本路径与依赖列表。</li><li>生成迁移计划，查看风险分、阻断项和六阶段任务板。</li><li>运行判断/解释/生成，得到可执行命令与证据说明。</li><li>把测试或迁移工具输出粘贴到“工具观察”，任务板会按通过/失败更新。</li><li>导出 JSON，留作评审或交接。</li></ol></div>
-<div class="card"><h2>BYOK 真实模型（核心路径）</h2><ol><li>在“模型与边界”填入 OpenAI 兼容端点、模型名与 API Key，保存后测试连接。</li><li>未配置时，判断/解释/生成/观察会显示“模型任务不可用（等待配置）”，不会用规则跑出正式结果。</li><li>在项目页运行能力时，系统只生成“发送确认”，不会立刻联网。</li><li>核对预览中的项目、依赖、计划与工具输出范围，再点确认。</li><li>调用有 1–60 秒超时、输出上限和每日次数预算；失败后可选择明确标注的本地辅助草稿，或重新发起模型运行，不自动重试。</li></ol><p class="muted">API Key 由服务端加密保存，页面只显示末四位；导出 JSON 不含 Key。</p></div>
-<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>本地演示只用于界面预览，标注“非 AI 结果”，不写入迁移计划；BYOK 输出由你配置的模型生成，可能错误，页面会标注来源。</li><li>没有多人权限、审批流、账单对账与真实模型同 SHA 验收证据。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
+        '''<div class="card"><h2>一条主流程</h2><ol><li>新建项目，填写版本路径与依赖列表。</li><li>配置模型后生成迁移计划：预览并确认发送，模型给出决策、步骤、任务板与兼容性判断，校验通过才保存。</li><li>运行判断/解释/生成，得到可执行命令与证据说明。</li><li>把测试或迁移工具输出粘贴到“工具观察”，任务板会按通过/失败更新。</li><li>导出 JSON，留作评审或交接。</li></ol></div>
+<div class="card"><h2>BYOK 真实模型（核心路径）</h2><ol><li>在“模型与边界”填入 OpenAI 兼容端点、模型名与 API Key，保存后测试连接。</li><li>未配置时，迁移计划与判断/解释/生成/观察会显示“模型任务不可用（等待配置）”，不会用规则跑出正式计划。</li><li>生成计划或运行能力时，系统只生成“发送确认”，不会立刻联网；计划输出必须通过结构与依赖校验才会保存。</li><li>核对预览中的项目、依赖、计划与工具输出范围，再点确认。</li><li>调用有 1–60 秒超时、输出上限和每日次数预算；失败后可选择明确标注的本地草稿，或重新发起模型运行，不自动重试。</li></ol><p class="muted">API Key 由服务端加密保存，页面只显示末四位；导出 JSON 不含 Key。</p></div>
+<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>本地演示只用于界面预览，标注“非 AI 结果”，不生成或覆盖计划；BYOK 输出由你配置的模型生成，可能错误，页面会标注来源。</li><li>风险分由规则计算，模型决策可覆盖建议但会记录覆盖与依据。</li><li>没有多人权限、审批流、账单对账与真实模型同 SHA 验收证据。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
 <div class="card"><h2>入口</h2><p><code>python -m app.cli demo</code> 运行端到端样例；<code>python -m app.cli serve --port 8080</code> 启动工作台。</p></div>
 <div class="card"><h2>作者与联系</h2><p>罗之之 · GitHub <a href="https://github.com/wushiyi105-jpg">@wushiyi105-jpg</a> · 15071889700</p></div>''',
         "help",
@@ -552,6 +648,12 @@ class Handler(BaseHTTPRequestHandler):
                         run = latest[0] if latest else None
                 if run and run["project_id"] == project["id"]:
                     ai_result = run["output"]
+            model_notice = ""
+            if query.get("model", [""])[0] == "missing":
+                model_notice = (
+                    "本次请求未调用模型：迁移计划与判断/解释/生成/观察都必须由已配置模型完成。"
+                    "系统没有用规则草稿生成或覆盖正式计划；配置模型后重新发起即可。"
+                )
             return self._send(
                 200,
                 project_page(
@@ -560,6 +662,7 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.list_ai_runs(project["id"]),
                     ai_result=ai_result,
                     pending=pending,
+                    model_notice=model_notice,
                 ),
             )
         match = re.fullmatch(r"/projects/([a-f0-9]+)/export", path)
@@ -612,8 +715,16 @@ class Handler(BaseHTTPRequestHandler):
                 project = STORE.get_project(match.group(1))
                 if not project:
                     raise ValueError("项目不存在")
-                STORE.save_plan(project["id"], domain.build_plan(project))
-                return self._redirect(f"/projects/{project['id']}")
+                settings = STORE.get_settings()
+                state = model_status(settings)
+                if not state["ready"]:
+                    # The formal migration plan is model-owned; a rule plan is
+                    # never written here, even in explicit local-demo mode.
+                    return self._redirect(f"/projects/{project['id']}?model=missing")
+                pending = _create_plan_pending(project)
+                if pending:
+                    return self._redirect(f"/projects/{project['id']}?pending={pending['id']}")
+                raise ValueError("计划生成预览创建失败：请检查模型配置后重试，未运行本地替代")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/tasks/(\d+)/toggle", path)
             if match:
                 project = STORE.get_project(match.group(1))
@@ -704,6 +815,24 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "fallback":
                     if pending["status"] not in {"failed", "expired"}:
                         raise ValueError("只有失败或过期的发送可以回退")
+                    if pending["capability"] == "plan":
+                        draft = domain.build_plan(project)
+                        output = {
+                            "capability": "plan",
+                            "title": "迁移计划草稿",
+                            "summary": draft["summary"],
+                            "bullets": draft["steps"][:6],
+                            "model_driven": False,
+                            "provider": "local-draft",
+                            "draft": True,
+                            "notice": (
+                                "本地规则草稿：由确定性规则生成，不是模型计划，仅供人工参考；"
+                                "没有写入或覆盖迁移计划，可在配置恢复后重新生成正式计划。"
+                            ),
+                        }
+                        if not STORE.finalize_plan_draft(run_id, project_id, output):
+                            raise ValueError("发送状态已变化，未重复写入本地规则草稿")
+                        return self._redirect(f"/projects/{project_id}?run={run_id}")
                     snapshot = pending.get("plan_snapshot") or {}
                     output = ai.run(
                         pending["capability"],
@@ -739,6 +868,63 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("发送内容摘要不一致，未发送")
                     request = claimed["request"]
                     trace: list[dict[str, Any]] | None = None
+                    if claimed["capability"] == "plan":
+                        result = MODEL_CLIENT.complete(
+                            base_url=str(request["endpoint"]),
+                            api_key=api_key,
+                            model=str(request["model"]),
+                            messages=claimed["messages"],
+                            max_tokens=int(request["max_output_tokens"]),
+                            timeout=float(request["timeout_seconds"]),
+                        )
+                        output_digest = hashlib.sha256(result.content.encode("utf-8")).hexdigest()
+                        try:
+                            payload_obj = ai.parse_model_plan(result.content)
+                            plan_data = domain.validate_model_plan(
+                                claimed["project_snapshot"],
+                                payload_obj,
+                                model=str(request["model"]),
+                                request_digest=str(request["content_digest"]),
+                                output_digest=output_digest,
+                            )
+                        except ValueError as exc:
+                            raise ValueError(f"模型计划未通过校验，未写入计划：{exc}") from exc
+                        output = {
+                            "capability": "plan",
+                            "title": "迁移计划",
+                            "summary": plan_data["summary"],
+                            "bullets": [
+                                f"模型决策 {plan_data['decision']}；规则建议 {plan_data['rule_decision']}"
+                                + ("（模型覆盖规则建议）" if plan_data["model_override"] else ""),
+                                f"执行步骤 {len(plan_data['steps'])} 条、任务 {len(plan_data['tasks'])} 个",
+                                f"兼容性判断 {len(plan_data['compatibility'])} 个依赖",
+                            ],
+                            "confidence": 0.8,
+                            "next_action": "按任务板执行；验证结果请用工具观察记录，不自动执行命令",
+                            "model_driven": True,
+                            "provider": "byok",
+                            "model": str(request["model"]),
+                            "decision": plan_data["decision"],
+                            "rule_decision": plan_data["rule_decision"],
+                            "model_override": plan_data["model_override"],
+                            "request_digest": str(request["content_digest"]),
+                            "output_digest": output_digest,
+                        }
+                        committed = STORE.commit_plan_pending(
+                            run_id,
+                            project_id,
+                            claimed["claim_token"],
+                            plan_data,
+                            output,
+                            provider="byok",
+                            model=str(request["model"]),
+                            latency_ms=result.latency_ms,
+                            input_tokens=result.input_tokens,
+                            output_tokens=result.output_tokens,
+                        )
+                        if not committed["ok"]:
+                            raise ValueError(str(committed["error"]))
+                        return self._redirect(f"/projects/{project_id}?run={run_id}")
                     if claimed["capability"] == "observe":
 
                         def complete_step(messages: list[dict[str, str]]):

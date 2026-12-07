@@ -14,6 +14,7 @@ from typing import Any
 from . import domain, tools
 
 CAPABILITIES = [
+    {"key": "plan", "label": "迁移计划", "description": "由模型给出决策、步骤、任务板与兼容性判断"},
     {"key": "judge", "label": "判断", "description": "判断是否放行、灰度或阻断"},
     {"key": "explain", "label": "解释", "description": "解释风险来源与判断依据"},
     {"key": "generate", "label": "生成", "description": "生成迁移命令与检查清单"},
@@ -28,6 +29,17 @@ SYSTEM_PROMPT = """你是 Upgrade Path 的升级迁移评审助手。你只基�
 - next_action: 不超过 120 字的下一步
 - code: 可选字符串；只有“生成”能力可以放迁移命令，其他能力留空
 风险判断必须说明主版本、破坏性标记、依赖数量和验证状态的影响。不能把未运行的验证说成通过。"""
+
+PLAN_SYSTEM_PROMPT = """你是 Upgrade Path 的迁移计划器。系统已用确定性规则算出版本风险分、风险等级与规则建议，这些事实不可改写；你负责给出迁移决策、执行步骤、任务板与逐依赖兼容性判断。
+只输出一个 JSON 对象，不要 Markdown 代码围栏，不要额外解释。字段：
+- summary: 10–600 字，说明版本路径与核心策略
+- decision: 只能是 go、canary、block 之一
+- rationale: 10–600 字，解释为什么这样决策；若与规则建议不同，必须说明差异依据
+- steps: 3–8 条字符串，覆盖冻结、兼容验证、迁移、回归、放量与回滚中的关键动作
+- tasks: 4–24 个对象，每个 {"phase": "freeze|compat|migrate|verify|rollout|rollback", "title": "5–200 字"}
+- compatibility: 与依赖列表一一对应的对象数组，每个 {"dependency": "依赖名", "verdict": "compatible|needs_check|incompatible", "rationale": "5–300 字"}
+- 不得虚构未提供的依赖、命令结果或生产数据；不得声称验证已通过（只能 not_run）。
+任务标题不得重复；dependency 必须来自输入依赖列表；缺少任一依赖的兼容性判断会被拒绝。"""
 
 MAX_MODEL_STEPS = 3
 
@@ -435,6 +447,7 @@ def build_remote_messages(
     if capability == "observe":
         context["tool_output"] = str(payload.get("output", ""))[:20000]
     instructions = {
+        "plan": "生成核心迁移计划：decision、步骤、任务板与逐依赖兼容性，必须使用给定字段。",
         "judge": "判断当前计划应 go、canary 还是 block，并给出依据。",
         "explain": "解释风险分与阻断证据，不要只复述总分。",
         "generate": "生成可复制的升级命令与迁移检查清单，命令只供展示。",
@@ -447,6 +460,69 @@ def build_remote_messages(
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": instructions + "\n\n输入 JSON：\n" + raw},
     ]
+
+
+def build_plan_messages(
+    project: dict[str, Any], assessment: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Build the bounded prompt that asks the model for the core plan."""
+    context = {
+        "capability": "plan",
+        "project": {
+            "name": project.get("name"),
+            "repo": project.get("repo"),
+            "package_manager": project.get("package_manager"),
+            "current_version": project.get("current_version"),
+            "target_version": project.get("target_version"),
+            "notes": project.get("notes", ""),
+            "dependencies": project.get("dependencies", []),
+        },
+        "deterministic_risk_facts": {
+            "score": assessment.get("score"),
+            "risk": assessment.get("risk"),
+            "rule_decision": assessment.get("decision"),
+            "findings": assessment.get("findings", [])[:12],
+            "major_count": assessment.get("major_count"),
+            "breaking_count": assessment.get("breaking_count"),
+        },
+        "phases": [{"key": key, "label": label} for key, label in domain.PHASES],
+        "output_schema": {
+            "summary": "string 10-600",
+            "decision": "go|canary|block",
+            "rationale": "string 10-600",
+            "steps": ["string 5-300", "3-8 items"],
+            "tasks": [{"phase": "freeze|compat|migrate|verify|rollout|rollback", "title": "string 5-200"}],
+            "compatibility": [
+                {"dependency": "name from dependencies", "verdict": "compatible|needs_check|incompatible", "rationale": "string 5-300"}
+            ],
+        },
+    }
+    raw = json.dumps(context, ensure_ascii=False)
+    if len(raw) > 24000:
+        raw = raw[:24000] + "…[上下文已截断]"
+    return [
+        {"role": "system", "content": PLAN_SYSTEM_PROMPT},
+        {"role": "user", "content": "请按上述字段输出本项目的迁移核心计划。\n\n输入 JSON：\n" + raw},
+    ]
+
+
+def parse_model_plan(content: str) -> dict[str, Any]:
+    """Extract the model's JSON plan object; validation happens in ``domain``."""
+    text = str(content or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:].lstrip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("模型没有返回 JSON 计划")
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValueError("模型计划不是有效 JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("模型计划必须是 JSON 对象")  # noqa: TRY004
+    return payload
 
 
 def messages_digest(messages: list[dict[str, str]]) -> str:
