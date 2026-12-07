@@ -95,12 +95,41 @@ def _risk_tone(risk: str) -> str:
 
 def _provider_badge(provider: str) -> str:
     labels = {
-        "local": ("本地模拟", "blue"),
         "byok": ("BYOK 模型", "green"),
-        "local-fallback": ("本地回退", "amber"),
+        "local-demo": ("本地演示·非 AI 结果", "amber"),
+        "local-draft": ("本地辅助草稿·非模型结果", "amber"),
+        "local-fallback": ("旧版本地回退", "amber"),
+        "local": ("旧版本地模拟", "amber"),
     }
     text, tone = labels.get(provider, (provider or "未知来源", "slate"))
     return _badge(text, tone)
+
+
+MODEL_UNAVAILABLE_MESSAGE = (
+    "模型任务不可用：等待配置。请先在“模型与边界”填写 OpenAI 兼容端点、真实模型名并保存 API Key；"
+    "本地规则不会代跑核心能力。"
+)
+
+
+def model_status(settings: dict) -> dict:
+    """Return whether the configured model can serve core capabilities."""
+    mode = str(settings.get("provider_mode", ""))
+    if mode != "byok":
+        return {
+            "ready": False,
+            "mode": "local-simulation",
+            "reason": "当前为“本地演示”模式：只提供明确标注的界面预览，不产出 AI 结果。",
+        }
+    parsed = urlparse(str(settings.get("base_url", "")).strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {"ready": False, "mode": "byok", "reason": "缺少 OpenAI 兼容端点地址。"}
+    model_name = str(settings.get("model_name", "")).strip()
+    if not model_name or model_name == "upgrade-path-local":
+        return {"ready": False, "mode": "byok", "reason": "缺少真实模型名称。"}
+    if not settings.get("has_api_key"):
+        return {"ready": False, "mode": "byok", "reason": "尚未保存 API Key。"}
+    return {"ready": True, "mode": "byok", "reason": ""}
+
 
 
 def layout(title: str, body: str, active: str = "") -> str:
@@ -147,7 +176,7 @@ pre{{white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;background
 @media(max-width:520px){{.grid,.ai-grid{{grid-template-columns:1fr}}h1{{font-size:23px}}th:nth-child(3),td:nth-child(3){{display:none}}}}
 </style></head><body><div class="shell"><aside class="side">
 <div class="brand"><div class="mark">UP</div><div><b>{esc(domain.TITLE)}</b><small>dependency migration desk</small></div></div>
-{links}<div class="side-note">本地工作台 · SQLite<br>默认本地模拟；BYOK 需保存后确认发送<br>不做生产环境自动执行</div>
+{links}<div class="side-note">本地工作台 · SQLite<br>核心能力默认由 BYOK 模型完成<br>未配置时显示“模型不可用”</div>
 </aside><main class="main"><div class="top"><div><h1>{esc(title)}</h1><p class="tag">{esc(domain.TAGLINE)}</p></div><a class="button ghost" href="/projects/new">+ 新建升级</a></div>{body}
 <div class="footer">Upgrade Path {esc(domain.VERSION)} · 原创项目 · 作者 罗之之 · GitHub @wushiyi105-jpg · 15071889700 · 真实模型仅按 BYOK 确认发送，不声称正式验收</div></main></div></body></html>'''
 
@@ -181,7 +210,7 @@ def dashboard_page() -> str:
 <div class="card"><div class="metric-label">已完成任务</div><div class="metric">{stats["tasks_done"]}</div><span class="muted">来自任务板</span></div>
 </div>
 <div class="two"><div class="card"><h2>升级项目</h2>{project_table}</div>
-<div class="card"><h2>最近能力运行</h2><ul>{run_items}</ul><p class="muted">默认使用本地确定性能力；BYOK 模式需在项目页核对发送范围并确认后才调用模型。</p></div></div>''',
+<div class="card"><h2>最近能力运行</h2><ul>{run_items}</ul><p class="muted">核心能力由你配置的模型完成；未配置时显示“模型任务不可用”，不会用本地规则冒充模型结果。</p></div></div>''',
         "dashboard",
     )
 
@@ -253,8 +282,8 @@ def pending_block(project: dict, pending: dict) -> str:
     elif status in {"failed", "expired"}:
         actions = (
             f'<form method="post" action="/projects/{esc(project["id"])}/runs/{esc(pending["id"])}/fallback" style="display:inline">'
-            '<button type="submit">改用本地确定性能力</button></form>'
-            '<span class="muted" style="margin-left:10px">不会重试远端，不会重复计费</span>'
+            '<button class="secondary" type="submit">改用本地辅助草稿（非模型结果）</button></form>'
+            '<span class="muted" style="margin-left:10px">不重试远端、不重复计费；草稿仅供人工参考，不写计划</span>'
         )
     step_note = ""
     if is_observe:
@@ -283,6 +312,21 @@ def project_page(
     pending: dict | None = None,
 ) -> str:
     dependencies = project.get("dependencies", [])
+    settings = STORE.get_settings() if STORE else {}
+    state = model_status(settings)
+    if state["ready"]:
+        model_card = (
+            f'<div class="card"><h2>模型就绪</h2><p>{_badge("BYOK 模型", "green")} '
+            f'<b>{esc(settings.get("model_name", ""))}</b> · <code>{esc(settings.get("base_url", ""))}</code></p>'
+            '<p class="muted">判断、解释、生成与工具观察由该模型完成；每次发送前仍需核对范围并确认。</p></div>'
+        )
+    else:
+        model_card = (
+            '<div class="card"><h2>模型任务不可用（等待配置）</h2>'
+            f'<div class="error">{esc(MODEL_UNAVAILABLE_MESSAGE)}</div>'
+            f'<p class="muted">原因：{esc(state["reason"])} 本地演示只提供明确标注的界面预览，不会写入迁移计划，也不冒充 AI 结果。</p>'
+            '<a class="button" href="/settings">去配置模型</a></div>'
+        )
     dep_rows = "".join(
         f'<tr><td><b>{esc(d["name"])}</b></td><td>{esc(d["current_version"])} → {esc(d["target_version"])}</td>'
         f'<td>{_badge(d.get("upgrade_type", "patch"), "red" if d.get("upgrade_type") == "major" else "amber" if d.get("upgrade_type") == "minor" else "green")}</td>'
@@ -354,13 +398,14 @@ def project_page(
 <div class="actions"><a class="button ghost" href="/projects/{esc(project["id"])}/export">导出 JSON</a>
 <form method="post" action="/projects/{esc(project["id"])}/plan"><button type="submit">{"重新生成计划" if plan_row else "生成迁移计划"}</button></form></div></div>
 {f'<p>{esc(project["notes"])}</p>' if project.get("notes") else ""}</div>
+{model_card}
 <div class="two"><div class="card"><h2>依赖与 API 变更</h2><table><thead><tr><th>对象</th><th>版本</th><th>类型</th><th>破坏性</th></tr></thead><tbody>{dep_rows}</tbody></table></div>
 <div class="card"><h2>能力工作台</h2><div class="ai-grid">
 <div class="ai-card"><b>判断</b><p>是否放行、灰度或阻断</p><form method="post" action="/projects/{esc(project["id"])}/ai/judge"><button>运行判断</button></form></div>
 <div class="ai-card"><b>解释</b><p>解释风险分与证据</p><form method="post" action="/projects/{esc(project["id"])}/ai/explain"><button>运行解释</button></form></div>
 <div class="ai-card"><b>生成</b><p>命令与迁移检查清单</p><form method="post" action="/projects/{esc(project["id"])}/ai/generate"><button>运行生成</button></form></div>
 <div class="ai-card"><b>工具观察</b><p>粘贴测试/迁移输出</p><form method="post" action="/projects/{esc(project["id"])}/observe"><textarea name="output" rows="3" placeholder="PASS test_contract&#10;FAIL test_serializer"></textarea><button>记录观察</button></form></div>
-</div><p class="muted">默认走本地确定性回退；BYOK 模式先展示完整发送范围，确认后才调用已保存的兼容端点。</p></div></div>
+</div><p class="muted">核心能力由模型完成：先展示完整发送范围，确认后才调用已保存端点。未配置时显示“模型任务不可用”，不会用规则结果冒充。</p></div></div>
 {pending_html}{ai_html}{plan_html}
 <div class="two"><div class="card"><h2>能力运行记录</h2><ul>{run_items}</ul></div>
 <div class="card"><h2>边界与下一步</h2><p>这个版本已覆盖项目、依赖、风险、计划、任务板、四项能力与 BYOK 确认发送；仍没有多人权限、生产执行器和真实模型同 SHA 验收证据。</p><a href="/help">查看完整边界 →</a></div></div>''',
@@ -375,13 +420,25 @@ def settings_page(settings: dict, saved: bool = False, notice: str = "", notice_
         else "尚未保存 Key"
     )
     notice_html = f'<div class="badge {esc(notice_tone)}">{esc(notice)}</div>' if notice else ""
+    state = model_status(settings)
+    status_html = (
+        f'<div class="card"><h2>模型状态</h2>{_badge("已就绪", "green")}'
+        f'<p>{esc(settings.get("model_name", ""))} · <code>{esc(settings.get("base_url", ""))}</code></p>'
+        '<p class="muted">核心能力由该模型完成；每次发送仍需先预览再确认。</p></div>'
+        if state["ready"]
+        else (
+            '<div class="card"><h2>模型任务不可用（等待配置）</h2>'
+            f'<div class="error">{esc(MODEL_UNAVAILABLE_MESSAGE)}</div>'
+            f'<p class="muted">当前原因：{esc(state["reason"])}</p></div>'
+        )
+    )
     return layout(
         "模型与边界",
-        f'''<div class="card"><h2>能力配置</h2>{'<div class="badge green">已保存</div>' if saved else ''} {notice_html}<p class="muted">配置代 {esc(settings.get("config_generation", 1))} · 每次保存都会使未确认的预览失效。</p>
+        f'''{status_html}<div class="card"><h2>能力配置</h2>{'<div class="badge green">已保存</div>' if saved else ''} {notice_html}<p class="muted">配置代 {esc(settings.get("config_generation", 1))} · 每次保存都会使未确认的预览失效。</p>
 <form method="post" action="/settings">
 <div class="row"><div><label>运行模式</label><select name="provider_mode">
-<option value="local-simulation" {"selected" if settings.get("provider_mode") == "local-simulation" else ""}>本地确定性模拟（无需 Key）</option>
-<option value="byok" {"selected" if settings.get("provider_mode") == "byok" else ""}>BYOK 真实模型（确认后发送）</option>
+<option value="byok" {"selected" if settings.get("provider_mode") == "byok" else ""}>BYOK 真实模型（核心能力必需，确认后发送）</option>
+<option value="local-simulation" {"selected" if settings.get("provider_mode") == "local-simulation" else ""}>本地演示（仅界面预览，不产出 AI 结果）</option>
 </select></div>
 <div><label>模型名称</label><input name="model_name" value="{esc(settings.get("model_name", ""))}" placeholder="gpt-4.1-mini / 兼容模型名"></div></div>
 <label>OpenAI 兼容端点</label><input name="base_url" value="{esc(settings.get("base_url", ""))}" placeholder="https://api.example.com/v1">
@@ -394,7 +451,7 @@ def settings_page(settings: dict, saved: bool = False, notice: str = "", notice_
 <div class="actions"><button type="submit">保存配置</button></div></form></div>
 <div class="card"><h2>连接检查</h2><p>先保存 BYOK 配置，再用已保存的 Key 发一条固定 16-token 的最小请求。这个检查不写入能力运行记录，也不会读取项目内容。</p>
 <form method="post" action="/settings/test"><button class="secondary" type="submit">测试 BYOK 连接</button></form></div>
-<div class="card"><h2>真实模型边界</h2><p>BYOK 运行分两步：先生成发送范围预览，用户在项目页确认后才会向端点发送。Key 只存在服务端密文；不把 Key 传给浏览器、日志或导出 JSON。每次调用有超时、输出上限和每日次数预算，失败后可回退本地确定性能力，不自动重试。</p><p class="muted">本地模式不访问网络。真实模型输出仍可能错误，页面标注来源；当前没有多人权限、账单对账和生产执行器，不声称正式商用验收。</p></div>''',
+<div class="card"><h2>真实模型边界</h2><p>BYOK 运行分两步：先生成发送范围预览，用户在项目页确认后才会向端点发送。Key 只存在服务端密文；不把 Key 传给浏览器、日志或导出 JSON。每次调用有超时、输出上限和每日次数预算；失败后可选择明确标注的“本地辅助草稿（非模型结果）”，也可在配置恢复后重新发起模型运行，不自动重试。</p><p class="muted">本地演示模式不访问网络、不写入计划、不产出 AI 结果。真实模型输出仍可能错误，页面标注来源；当前没有多人权限、账单对账和生产执行器，不声称正式商用验收。</p></div>''',
         "settings",
     )
 
@@ -404,8 +461,8 @@ def help_page() -> str:
     return layout(
         "使用说明",
         '''<div class="card"><h2>一条主流程</h2><ol><li>新建项目，填写版本路径与依赖列表。</li><li>生成迁移计划，查看风险分、阻断项和六阶段任务板。</li><li>运行判断/解释/生成，得到可执行命令与证据说明。</li><li>把测试或迁移工具输出粘贴到“工具观察”，任务板会按通过/失败更新。</li><li>导出 JSON，留作评审或交接。</li></ol></div>
-<div class="card"><h2>BYOK 真实模型</h2><ol><li>在“模型与边界”填入 OpenAI 兼容端点、模型名与 API Key，保存后测试连接。</li><li>在项目页运行能力时，系统只生成“发送确认”，不会立刻联网。</li><li>核对预览中的项目、依赖、计划与工具输出范围，再点确认。</li><li>调用有 1–60 秒超时、输出上限和每日次数预算；失败可回退本地确定性能力，不自动重试。</li></ol><p class="muted">API Key 由服务端加密保存，页面只显示末四位；导出 JSON 不含 Key。</p></div>
-<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>本地模式是确定性模拟；BYOK 输出由你配置的模型生成，可能错误，页面会标注来源。</li><li>没有多人权限、审批流、账单对账与真实模型同 SHA 验收证据。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
+<div class="card"><h2>BYOK 真实模型（核心路径）</h2><ol><li>在“模型与边界”填入 OpenAI 兼容端点、模型名与 API Key，保存后测试连接。</li><li>未配置时，判断/解释/生成/观察会显示“模型任务不可用（等待配置）”，不会用规则跑出正式结果。</li><li>在项目页运行能力时，系统只生成“发送确认”，不会立刻联网。</li><li>核对预览中的项目、依赖、计划与工具输出范围，再点确认。</li><li>调用有 1–60 秒超时、输出上限和每日次数预算；失败后可选择明确标注的本地辅助草稿，或重新发起模型运行，不自动重试。</li></ol><p class="muted">API Key 由服务端加密保存，页面只显示末四位；导出 JSON 不含 Key。</p></div>
+<div class="card"><h2>明确边界</h2><ul><li>不做生产环境自动升级，不执行用户粘贴的命令。</li><li>本地演示只用于界面预览，标注“非 AI 结果”，不写入迁移计划；BYOK 输出由你配置的模型生成，可能错误，页面会标注来源。</li><li>没有多人权限、审批流、账单对账与真实模型同 SHA 验收证据。</li><li>当前不是正式商用验收；完整证据包与同 SHA UI 截图仍待补。</li></ul></div>
 <div class="card"><h2>入口</h2><p><code>python -m app.cli demo</code> 运行端到端样例；<code>python -m app.cli serve --port 8080</code> 启动工作台。</p></div>
 <div class="card"><h2>作者与联系</h2><p>罗之之 · GitHub <a href="https://github.com/wushiyi105-jpg">@wushiyi105-jpg</a> · 15071889700</p></div>''',
         "help",
@@ -573,12 +630,30 @@ class Handler(BaseHTTPRequestHandler):
                 if not project or not plan_row:
                     raise ValueError("请先生成迁移计划")
                 capability = match.group(2)
+                settings = STORE.get_settings()
+                state = model_status(settings)
+                if not state["ready"]:
+                    if state["mode"] != "byok":
+                        output = ai.run(capability, project, plan_row["data"])
+                        output["provider"] = "local-demo"
+                        output["model_driven"] = False
+                        output["notice"] = (
+                            "本地演示输出：仅用于界面预览，不是 AI 结果，也不写入迁移计划。"
+                        )
+                        STORE.save_ai_run(
+                            project["id"],
+                            plan_row["id"],
+                            capability,
+                            {},
+                            output,
+                            provider="local-demo",
+                        )
+                        return self._redirect(f"/projects/{project['id']}?demo=1")
+                    return self._redirect(f"/projects/{project['id']}?model=missing")
                 pending = _create_byok_pending(project, plan_row, capability, {})
                 if pending:
                     return self._redirect(f"/projects/{project['id']}?pending={pending['id']}")
-                output = ai.run(capability, project, plan_row["data"])
-                STORE.save_ai_run(project["id"], plan_row["id"], capability, {}, output)
-                return self._redirect(f"/projects/{project['id']}")
+                raise ValueError("模型发送预览创建失败：请检查模型配置后重试，未运行本地替代")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/observe", path)
             if match:
                 project = STORE.get_project(match.group(1))
@@ -586,15 +661,35 @@ class Handler(BaseHTTPRequestHandler):
                 if not project or not plan_row:
                     raise ValueError("请先生成迁移计划")
                 payload = {"output": form.get("output", "")}
+                settings = STORE.get_settings()
+                state = model_status(settings)
+                if not state["ready"]:
+                    if state["mode"] != "byok":
+                        _, output = ai.observe(
+                            project, plan_row["data"], payload["output"]
+                        )
+                        payload["tool_trace"] = output.get("trace", [])
+                        output["provider"] = "local-demo"
+                        output["model_driven"] = False
+                        output["notice"] = (
+                            "本地演示输出：只记录粘贴文本，不是 AI 结果，也不写入迁移计划。"
+                        )
+                        STORE.save_ai_run(
+                            project["id"],
+                            plan_row["id"],
+                            "observe",
+                            payload,
+                            output,
+                            provider="local-demo",
+                        )
+                        return self._redirect(f"/projects/{project['id']}?demo=1")
+                    return self._redirect(f"/projects/{project['id']}?model=missing")
                 _, _, trace, _ = tools.observe_flow(project, plan_row["data"], payload["output"])
                 payload["tool_trace"] = trace
                 pending = _create_byok_pending(project, plan_row, "observe", payload)
                 if pending:
                     return self._redirect(f"/projects/{project['id']}?pending={pending['id']}")
-                updated, output = ai.observe(project, plan_row["data"], payload["output"])
-                STORE.update_plan(plan_row["id"], updated)
-                STORE.save_ai_run(project["id"], plan_row["id"], "observe", payload, output)
-                return self._redirect(f"/projects/{project['id']}")
+                raise ValueError("模型发送预览创建失败：请检查模型配置后重试，未运行本地替代")
             match = re.fullmatch(r"/projects/([a-f0-9]+)/runs/([a-f0-9]+)/(confirm|cancel|fallback)", path)
             if match:
                 project_id, run_id, action = match.groups()
@@ -616,14 +711,13 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot,
                         pending["payload"],
                     )
-                    plan_update = None
-                    if pending["capability"] == "observe":
-                        plan_update, _ = ai.observe(
-                            project, snapshot, pending["payload"].get("output", "")
-                        )
-                    output["provider"] = "local-fallback"
+                    output["provider"] = "local-draft"
                     output["fallback_from"] = "byok"
                     output["model_driven"] = False
+                    output["notice"] = (
+                        "本地辅助草稿：由确定性规则生成，仅供人工参考，不是模型结果，"
+                        "也不会写入迁移计划；可在配置恢复后重新发起模型运行。"
+                    )
                     finalized = STORE.finalize_pending(
                         run_id,
                         project_id,
@@ -631,12 +725,12 @@ class Handler(BaseHTTPRequestHandler):
                         pending["capability"],
                         pending["payload"],
                         output,
-                        provider="local-fallback",
-                        plan_update=plan_update,
+                        provider="local-draft",
+                        plan_update=None,
                         allowed_statuses=("failed", "expired"),
                     )
                     if not finalized:
-                        raise ValueError("发送状态已变化，未重复写入本地回退")
+                        raise ValueError("发送状态已变化，未重复写入本地辅助草稿")
                     return self._redirect(f"/projects/{project_id}?run={run_id}")
                 claimed = STORE.claim_pending(run_id, project_id)
                 try:

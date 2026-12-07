@@ -317,11 +317,11 @@ class Store:
 
     def get_settings(self) -> dict[str, Any]:
         defaults: dict[str, Any] = {
-            "provider_mode": "local-simulation",
-            "model_name": "upgrade-path-local",
+            "provider_mode": "byok",
+            "model_name": "",
             "base_url": "",
             "key_hint": "",
-            "note": "默认使用本地确定性能力，不调用外部模型。",
+            "note": "核心能力默认要求配置 OpenAI 兼容模型；未配置时显示“模型任务不可用”，本地规则不会代跑。",
             "timeout_seconds": 20,
             "max_output_tokens": 600,
             "daily_run_limit": 20,
@@ -363,7 +363,7 @@ class Store:
         current = self.get_settings()
         mode = str(values.get("provider_mode", current["provider_mode"])).strip()
         if mode not in {"local-simulation", "byok"}:
-            raise ValueError("运行模式只能是本地模拟或 BYOK")
+            raise ValueError("运行模式只能是“BYOK 模型”或“本地演示（非 AI 结果）”")
         base_url = str(values.get("base_url", current.get("base_url", ""))).strip()
         model_name = str(values.get("model_name", current.get("model_name", ""))).strip()
         timeout_seconds = self._int_setting(values, "timeout_seconds", current["timeout_seconds"], 1, 60)

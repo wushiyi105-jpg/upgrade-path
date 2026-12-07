@@ -42,12 +42,21 @@ class StoreTest(unittest.TestCase):
         project = self.store.create_project(self._project())
         plan = self.store.save_plan(project["id"], domain.build_plan(project))
         output = ai.run("judge", project, plan["data"])
-        run = self.store.save_ai_run(project["id"], plan["id"], "judge", {}, output)
+        self.assertEqual(output["kind"], "local-draft")
+        self.assertFalse(output["model_driven"])
+        run = self.store.save_ai_run(project["id"], plan["id"], "judge", {}, output, provider="local-draft")
         self.assertEqual(run["capability"], "judge")
         self.assertEqual(len(self.store.list_ai_runs(project["id"])), 1)
         saved = self.store.save_settings({"model_name": "local-test", "provider_mode": "local-simulation"})
         self.assertEqual(saved["model_name"], "local-test")
         self.assertEqual(saved["provider_mode"], "local-simulation")
+
+    def test_default_settings_require_model_configuration(self):
+        settings = self.store.get_settings()
+        self.assertEqual(settings["provider_mode"], "byok")
+        self.assertEqual(settings["model_name"], "")
+        self.assertEqual(settings["base_url"], "")
+        self.assertFalse(settings["has_api_key"])
 
     def test_late_result_cannot_overwrite_recovered_or_completed_pending(self):
         project = self.store.create_project(self._project())

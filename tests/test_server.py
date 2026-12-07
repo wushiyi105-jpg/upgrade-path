@@ -249,6 +249,7 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 303)
         project_path = location
+        project_id = project_path.rsplit("/", 1)[1]
         status, page, _ = self.request("GET", project_path)
         self.assertEqual(status, 200)
         self.assertIn("billing-api", page)
@@ -260,17 +261,39 @@ class ServerTest(unittest.TestCase):
         self.assertIn("迁移计划", page)
         self.assertIn("迁移任务板", page)
 
-        status, _, _ = self.request("POST", f"{project_path}/ai/judge")
+        # 默认未配置模型：核心能力明确不可用，不写任何 AI 运行记录。
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
         self.assertEqual(status, 303)
-        status, page, _ = self.request("GET", project_path)
-        self.assertIn("升级判断", page)
-        self.assertIn("本地模拟", page)
+        self.assertIn("model=missing", location)
+        status, page, _ = self.request("GET", location)
+        self.assertIn("模型任务不可用", page)
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
+        status, _, location = self.request("POST", f"{project_path}/observe", {"output": "PASS contract"})
+        self.assertIn("model=missing", location)
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
 
+        # 显式“本地演示”只产出标注过的预览，不写计划、不冒充 AI 结果。
+        status, _, _ = self.request(
+            "POST",
+            "/settings",
+            {"provider_mode": "local-simulation", "timeout_seconds": "20", "max_output_tokens": "600", "daily_run_limit": "20"},
+        )
+        self.assertEqual(status, 303)
+        status, _, location = self.request("POST", f"{project_path}/ai/judge")
+        self.assertEqual(status, 303)
+        self.assertIn("demo=1", location)
+        status, page, _ = self.request("GET", project_path)
+        self.assertIn("本地演示", page)
+        self.assertIn("升级判断", page)
+        runs = server.STORE.list_ai_runs(project_id)
+        self.assertEqual(runs[0]["provider"], "local-demo")
+        self.assertFalse(runs[0]["output"]["model_driven"])
+
+        verification_before = server.STORE.latest_plan(project_id)["data"]["verification"]
         status, _, _ = self.request("POST", f"{project_path}/observe", {"output": "PASS contract\nFAIL serializer"})
         self.assertEqual(status, 303)
-        status, page, _ = self.request("GET", project_path)
-        self.assertIn("工具观察", page)
-        self.assertIn("fail", page)
+        verification_after = server.STORE.latest_plan(project_id)["data"]["verification"]
+        self.assertEqual(verification_before, verification_after)
 
         status, payload, _ = self.request("GET", f"{project_path}/export")
         self.assertEqual(status, 200)
@@ -282,7 +305,8 @@ class ServerTest(unittest.TestCase):
         self.assertIn('"ok": true', payload)
         status, page, _ = self.request("GET", "/settings")
         self.assertEqual(status, 200)
-        self.assertIn("本地确定性模拟", page)
+        self.assertIn("模型任务不可用", page)
+        self.assertIn("BYOK 真实模型", page)
         status, page, _ = self.request("GET", "/help")
         self.assertEqual(status, 200)
         self.assertIn("明确边界", page)
@@ -707,13 +731,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("调用失败", page)
         self.assertIn("超时", page)
-        self.assertIn("改用本地确定性能力", page)
+        self.assertIn("改用本地辅助草稿", page)
 
         status, _, _ = self.request("POST", f"{project_path}/runs/{pending_id}/fallback")
         self.assertEqual(status, 303)
         status, page, _ = self.request("GET", project_path)
         self.assertEqual(status, 200)
-        self.assertIn("本地回退", page)
+        self.assertIn("本地辅助草稿", page)
         self.assertIn("升级判断", page)
 
 

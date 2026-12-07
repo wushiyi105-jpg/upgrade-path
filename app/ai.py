@@ -1,8 +1,9 @@
-"""Deterministic local capabilities plus bounded BYOK prompt construction.
+"""Core capabilities are model-driven; local rules are labelled drafts only.
 
-Local output never uses a network or real key and is labelled "本地模拟" in the
-UI.  BYOK prompts are built here, but no request is sent until the user
-confirms the saved preview in ``app.server``.
+The判断/解释/生成/工具观察四条核心路径在正常流程中由用户配置的 OpenAI 兼容
+模型完成（``build_remote_messages`` 构造有界提示，``app.server`` 确认后发送）。
+下面的确定性函数只在用户显式选择“本地演示”或失败后选择“本地辅助草稿”时使用，
+产物始终标注 ``local-draft``，不写入迁移计划，也不冒充 AI 结果。
 """
 from __future__ import annotations
 
@@ -376,17 +377,28 @@ def observe(project: dict[str, Any], plan: dict[str, Any], output: str) -> tuple
 
 
 def run(capability: str, project: dict[str, Any], plan: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Deterministic draft used only by the explicit local-demo/draft paths.
+
+    Callers must label these results as non-AI drafts; they never update the
+    migration plan and never replace a model run.
+    """
     payload = payload or {}
     if capability == "judge":
-        return judge(project, plan)
-    if capability == "explain":
-        return explain(project, plan)
-    if capability == "generate":
-        return generate(project, plan)
-    if capability == "observe":
+        result = judge(project, plan)
+    elif capability == "explain":
+        result = explain(project, plan)
+    elif capability == "generate":
+        result = generate(project, plan)
+    elif capability == "observe":
         _, result = observe(project, plan, str(payload.get("output", "")))
-        return result
-    raise ValueError("未知能力")
+    else:
+        raise ValueError("未知能力")
+    result.setdefault("model_driven", False)
+    result["kind"] = "local-draft"
+    result["notice"] = (
+        "确定性规则草稿：仅供人工参考，不是模型结果；核心能力需配置模型后运行。"
+    )
+    return result
 
 
 def build_remote_messages(
