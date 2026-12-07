@@ -329,15 +329,6 @@ class ServerTest(unittest.TestCase):
         status, page, _ = self.request("GET", location)
         self.assertIn("模型任务不可用", page)
         self.assertIn("还没有模型迁移计划", page)
-        status, _, location = self.request("POST", f"{project_path}/ai/judge")
-        self.assertEqual(status, 303)
-        self.assertIn("model=missing", location)
-        status, page, _ = self.request("GET", location)
-        self.assertIn("模型任务不可用", page)
-        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
-        status, _, location = self.request("POST", f"{project_path}/observe", {"output": "PASS contract"})
-        self.assertIn("model=missing", location)
-        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
 
         # 配置模型后，计划走真实入口：预览 -> 确认 -> 校验 -> 保存正式计划。
         self.assertEqual(self._configure_byok(daily=6)[0], 303)
@@ -388,6 +379,19 @@ class ServerTest(unittest.TestCase):
         status, payload, _ = self.request("GET", f"{project_path}/export")
         self.assertEqual(status, 200)
         self.assertIn('"product": "Upgrade Path"', payload)
+
+    def test_capabilities_require_model_when_plan_exists(self):
+        project_path = self._create_project(seed_plan=True)
+        project_id = project_path.rsplit("/", 1)[1]
+        for capability in ("judge", "explain", "generate"):
+            status, _, location = self.request("POST", f"{project_path}/ai/{capability}")
+            self.assertEqual(status, 303)
+            self.assertIn("model=missing", location)
+        status, _, location = self.request("POST", f"{project_path}/observe", {"output": "PASS contract"})
+        self.assertEqual(status, 303)
+        self.assertIn("model=missing", location)
+        self.assertEqual(ModelHandler.calls, [])
+        self.assertEqual(server.STORE.list_ai_runs(project_id), [])
 
     def _generate_model_plan(self, project_path):
         status, _, location = self.request("POST", f"{project_path}/plan")
